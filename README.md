@@ -173,6 +173,8 @@ Set both WebAuthn variables to the final origin before anyone registers a passke
 
 On Vercel, the first account can be created and further registration then stays closed. Set `ROOK_ALLOW_REGISTRATION=true` only if this server should keep accepting new vaults. Set it to `false` to close registration before that first account.
 
+If creating an account shows **“New vaults are closed on this server”**, the database already has at least one user. Either unlock that existing vault, or set `ROOK_ALLOW_REGISTRATION=true` in the Vercel **Production** environment and redeploy. Vercel environment changes only apply to new deployments; an existing deployment keeps its old environment.
+
 `npm run build` is the Vercel build. Vercel sets `VERCEL=1`, which selects the Nitro `vercel` preset. Local builds use the `node-server` preset so `npm start` can run `.output/server/index.mjs`.
 
 ## Project layout

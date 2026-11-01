@@ -211,12 +211,20 @@ export const registerFn = createServerFn({ method: 'POST' })
     const now = Date.now()
     const address = abuseAddress()
     if (address) await consumeLimit(db, `register-ip:${address}`, now, 60 * 60 * 1000, 8)
+    const userCount = await db.countUsers()
     const open = registrationAllowed({
       flag: process.env.ROOK_ALLOW_REGISTRATION,
       publicDeployment: Boolean(process.env.VERCEL),
-      userCount: await db.countUsers(),
+      userCount,
     })
-    if (!open) throw new Error('REGISTRATION_CLOSED')
+    if (!open) {
+      console.warn('Registration closed', {
+        flag: process.env.ROOK_ALLOW_REGISTRATION ?? 'unset',
+        userCount,
+        publicDeployment: Boolean(process.env.VERCEL),
+      })
+      throw new Error('REGISTRATION_CLOSED')
+    }
     if (await db.findUserByHandle(data.handle)) {
       throw new Error('HANDLE_TAKEN')
     }

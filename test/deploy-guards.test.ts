@@ -21,3 +21,15 @@ test('public registration stays open for the first vault and then closes', () =>
   assert.equal(registrationAllowed({ flag: 'false', publicDeployment: false, userCount: 0 }), false)
   assert.equal(registrationAllowed({ flag: undefined, publicDeployment: false, userCount: 3 }), true)
 })
+
+test('registration flag tolerates common deployment-dashboard spellings', () => {
+  for (const flag of [' true ', 'TRUE', '1', 'yes', 'on', '"true"', "'true'"]) {
+    assert.equal(registrationAllowed({ flag, publicDeployment: true, userCount: 9 }), true, flag)
+  }
+  for (const flag of [' false ', 'FALSE', '0', 'no', 'off', '"false"', "'false'"]) {
+    assert.equal(registrationAllowed({ flag, publicDeployment: false, userCount: 0 }), false, flag)
+  }
+  // Unknown values fall back to the first-account-only default.
+  assert.equal(registrationAllowed({ flag: 'maybe', publicDeployment: true, userCount: 0 }), true)
+  assert.equal(registrationAllowed({ flag: 'maybe', publicDeployment: true, userCount: 1 }), false)
+})
