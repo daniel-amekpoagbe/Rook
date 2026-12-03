@@ -1,5 +1,4 @@
 import { hostOf, newEntry, type Entry, type EntryType } from './vault'
-import { parseTotp } from './totp'
 
 export type ImportSource = 'chrome' | '1password' | 'bitwarden' | 'rook'
 
@@ -18,7 +17,7 @@ export const IMPORT_SOURCE_LABELS: Record<ImportSource, string> = {
 }
 
 type EntryFields = Partial<
-  Pick<Entry, 'title' | 'username' | 'password' | 'url' | 'notes' | 'totp' | 'card' | 'identity'>
+  Pick<Entry, 'title' | 'username' | 'password' | 'url' | 'notes' | 'card' | 'identity'>
 >
 
 interface CsvTable {
@@ -38,7 +37,6 @@ interface BitwardenUri {
 interface BitwardenLogin {
   username?: string
   password?: string
-  totp?: string
   uris?: BitwardenUri[]
 }
 
@@ -125,29 +123,6 @@ function splitTags(value: string | undefined, separator: 'space' | 'list'): stri
   ].slice(0, 30)
 }
 
-function totpSecret(value: string | undefined): string | undefined {
-  const raw = value?.trim()
-  if (!raw) return undefined
-  if (!raw.toLowerCase().startsWith('otpauth://')) return clean(raw, 200)
-
-  const config = parseTotp(raw)
-  if (!config) return undefined
-  if (config.algorithm === 'SHA-1' && config.digits === 6 && config.period === 30) {
-    return config.secret
-  }
-
-  // Preserve non-default algorithm/digit/period settings in a compact URI so
-  // an imported SHA-256 or 8-digit account does not silently generate the
-  // wrong code. The secret is still only stored inside the encrypted vault.
-  const params = new URLSearchParams({ secret: config.secret })
-  if (config.algorithm !== 'SHA-1') params.set('algorithm', config.algorithm)
-  if (config.digits !== 6) params.set('digits', String(config.digits))
-  if (config.period !== 30) params.set('period', String(config.period))
-  const label = encodeURIComponent(config.account ?? 'Rook')
-  const compact = `otpauth://totp/${label}?${params.toString()}`
-  return compact.length <= 200 ? compact : config.secret
-}
-
 function mapType(value: string | undefined): EntryType | null {
   const type = value?.trim().toLowerCase() ?? ''
   if (!type) return null
@@ -196,7 +171,6 @@ function fieldsFromMap(map: Record<string, string>, type: EntryType): EntryField
     password: clean(pick(map, 'password', 'loginpassword'), 2000),
     url,
     notes: clean(pick(map, 'notes', 'note'), 20000),
-    totp: totpSecret(pick(map, 'otpauth', 'otp', 'logintotp', 'totp')),
   }
 }
 
@@ -316,7 +290,6 @@ export function detectImportSource(text: string): ImportSource {
     keys.has('title') &&
     keys.has('username') &&
     keys.has('password') &&
-    keys.has('totp') &&
     keys.has('tags')
   ) {
     return 'rook'
@@ -520,7 +493,6 @@ function importBitwardenJson(text: string): ImportResult {
             username: clean(login.username, 300),
             password: clean(login.password, 2000),
             url: uris[0],
-            totp: totpSecret(login.totp),
             notes: loginNotes,
           },
           tags,

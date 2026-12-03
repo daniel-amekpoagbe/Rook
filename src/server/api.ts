@@ -52,13 +52,13 @@ const identityPayload = {
   ciphertext: identityCiphertext,
   nonce: vaultPayload.nonce,
 }
+const recoveryCiphertext = z.string().min(16).max(512)
+const recoveryPayload = {
+  authHash: authHashSchema,
+  ciphertext: recoveryCiphertext,
+  nonce: vaultPayload.nonce,
+}
 const entryIdSchema = z.string().min(1).max(128)
-const uuidSchema = z
-  .string()
-  .regex(
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    'Invalid id',
-  )
 const MAX_ACTIVE_RECIPIENT_SHARES = 50
 const MAX_ACTIVE_RECIPIENT_SHARES_PER_ENTRY = 20
 
@@ -66,10 +66,6 @@ async function store() {
   const db = await import('./db.server')
   const session = await import('./session.server')
   return { db, session }
-}
-
-async function passkeys() {
-  return import('./webauthn.server')
 }
 
 const WINDOW_MS = 15 * 60 * 1000
@@ -114,15 +110,37 @@ async function consumeLimit(
   await db.recordFailure(bucket, now, windowMs)
 }
 
-async function verifyCredentials(handleInput: string, authHash: string) {
+interface VerificationScope {
+  /** Rate-limit bucket for this proof. Defaults to the shared login bucket. */
+  bucket: string
+  limit: number
+  /** Namespace for the per-address bucket. */
+  addressPrefix: string
+}
+
+/**
+ * Re-authentication from a live session gets its own bucket. Otherwise an
+ * attacker who knows the handle could spend eight fake login attempts and then
+ * block the unlocked owner's saves and password change for fifteen minutes.
+ */
+function reauthScope(userId: string): VerificationScope {
+  return { bucket: `reauth:${userId}`, limit: 20, addressPrefix: 'reauth-ip' }
+}
+
+async function verifyCredentials(
+  handleInput: string,
+  authHash: string,
+  scope?: VerificationScope,
+) {
   const { db, session } = await store()
   const handle = handleInput.trim().toLowerCase()
   const now = Date.now()
-  const bucket = `login:${handle}`
+  const bucket = scope?.bucket ?? `login:${handle}`
+  const limit = scope?.limit ?? 8
   const address = abuseAddress()
-  const addressBucket = address ? `login-ip:${address}` : null
+  const addressBucket = address ? `${scope?.addressPrefix ?? 'login-ip'}:${address}` : null
 
-  if (await db.isRateLimited(bucket, now)) throw new Error('RATE_LIMITED')
+  if (await db.isRateLimited(bucket, now, limit)) throw new Error('RATE_LIMITED')
   if (addressBucket && (await db.isRateLimited(addressBucket, now, 40))) {
     throw new Error('RATE_LIMITED')
   }
@@ -137,6 +155,9 @@ async function verifyCredentials(handleInput: string, authHash: string) {
   }
 
   await db.clearFailures(bucket)
+  // A real login also clears the re-authentication budget. Otherwise a stolen
+  // session could keep the owner's saves locked after the owner signs in.
+  if (!scope) await db.clearFailures(`reauth:${user.id}`)
   return { db, session, user }
 }
 
@@ -172,7 +193,7 @@ export const createIdentityFn = createServerFn({ method: 'POST' })
     // A session cookie alone must not let an attacker install a sharing key
     // that future senders would wrap to. Proving the master password binds the
     // identity directory entry to the vault owner.
-    const verified = await verifyCredentials(user.handle, data.authHash)
+    const verified = await verifyCredentials(user.handle, data.authHash, reauthScope(user.id))
     if (verified.user.id !== user.id) throw new Error('INVALID_CREDENTIALS')
     const now = Date.now()
     const created = await db.createIdentity({
@@ -204,6 +225,7 @@ export const registerFn = createServerFn({ method: 'POST' })
       kdf: kdfSchema,
       authHash: z.string().regex(/^[0-9a-f]{64}$/),
       ...vaultPayload,
+      recovery: z.object(recoveryPayload).optional(),
     }),
   )
   .handler(async ({ data }) => {
@@ -245,6 +267,16 @@ export const registerFn = createServerFn({ method: 'POST' })
           version: 1,
           updated_at: now,
         },
+        data.recovery
+          ? {
+              user_id: userId,
+              auth_hash: session.sha256Hex(data.recovery.authHash),
+              ciphertext: data.recovery.ciphertext,
+              nonce: data.recovery.nonce,
+              created_at: now,
+              updated_at: now,
+            }
+          : undefined,
       )
     } catch (error) {
       if (db.isUniqueViolation(error)) throw new Error('HANDLE_TAKEN')
@@ -276,25 +308,14 @@ export const loginFn = createServerFn({ method: 'POST' })
     }),
   )
   .handler(async ({ data }) => {
-    const { db, session, user } = await verifyCredentials(data.handle, data.authHash)
-
-    if (await db.countPasskeys(user.id) === 0) {
-      await session.startSession(user.id)
-      return { handle: user.handle }
-    }
-
-    const webAuthn = await passkeys()
-    const challenge = await webAuthn.beginPasskeyLogin(user)
-    return {
-      handle: user.handle,
-      passkeyRequired: true as const,
-      ...challenge,
-    }
+    const { session, user } = await verifyCredentials(data.handle, data.authHash)
+    await session.startSession(user.id)
+    return { handle: user.handle }
   })
 
 /**
- * Re-authenticate the current session without starting a new one or asking for
- * a passkey. Used by master-password rotation, where the session already exists.
+ * Re-authenticate the current session without starting a new one. Used by
+ * master-password rotation, where the session already exists.
  */
 export const verifyAuthFn = createServerFn({ method: 'POST' })
   .validator(
@@ -307,76 +328,9 @@ export const verifyAuthFn = createServerFn({ method: 'POST' })
     const { session } = await store()
     const current = await session.requireUser()
     if (current.handle !== data.handle) throw new Error('INVALID_CREDENTIALS')
-    const { user } = await verifyCredentials(data.handle, data.authHash)
+    const { user } = await verifyCredentials(data.handle, data.authHash, reauthScope(current.id))
     if (user.id !== current.id) throw new Error('INVALID_CREDENTIALS')
     return { ok: true }
-  })
-
-export const beginPasskeyRegistrationFn = createServerFn({ method: 'POST' }).handler(async () => {
-  const { session } = await store()
-  const user = await session.requireUser()
-  const webAuthn = await passkeys()
-  return webAuthn.beginPasskeyRegistration(user)
-})
-
-export const finishPasskeyRegistrationFn = createServerFn({ method: 'POST' })
-  .validator(
-    z.object({
-      challengeId: uuidSchema,
-      response: z.unknown(),
-    }),
-  )
-  .handler(async ({ data }) => {
-    const { session } = await store()
-    const user = await session.requireUser()
-    const webAuthn = await passkeys()
-    return webAuthn.finishPasskeyRegistration(user, data.challengeId, data.response)
-  })
-
-export const finishPasskeyLoginFn = createServerFn({ method: 'POST' })
-  .validator(
-    z.object({
-      challengeId: uuidSchema,
-      response: z.unknown(),
-    }),
-  )
-  .handler(async ({ data }) => {
-    const { session } = await store()
-    const webAuthn = await passkeys()
-    const { user } = await webAuthn.finishPasskeyLogin(data.challengeId, data.response)
-    await session.startSession(user.id)
-    return { handle: user.handle }
-  })
-
-export const finishPasskeyRecoveryFn = createServerFn({ method: 'POST' })
-  .validator(
-    z.object({
-      challengeId: uuidSchema,
-      code: z.string().trim().min(1).max(128),
-    }),
-  )
-  .handler(async ({ data }) => {
-    const { session } = await store()
-    const webAuthn = await passkeys()
-    const { user } = await webAuthn.finishPasskeyRecovery(data.challengeId, data.code)
-    await session.startSession(user.id)
-    return { handle: user.handle }
-  })
-
-export const listPasskeysFn = createServerFn({ method: 'GET' }).handler(async () => {
-  const { session } = await store()
-  const user = await session.requireUser()
-  const webAuthn = await passkeys()
-  return webAuthn.listPasskeys(user)
-})
-
-export const removePasskeyFn = createServerFn({ method: 'POST' })
-  .validator(z.object({ id: uuidSchema }))
-  .handler(async ({ data }) => {
-    const { session } = await store()
-    const user = await session.requireUser()
-    const webAuthn = await passkeys()
-    return webAuthn.removePasskey(user, data.id)
   })
 
 export const logoutFn = createServerFn({ method: 'POST' }).handler(async () => {
@@ -409,7 +363,7 @@ export const pushVaultFn = createServerFn({ method: 'POST' })
   .handler(async ({ data }) => {
     const { db, session } = await store()
     const user = await session.requireUser()
-    const verified = await verifyCredentials(user.handle, data.authHash)
+    const verified = await verifyCredentials(user.handle, data.authHash, reauthScope(user.id))
     if (verified.user.id !== user.id) throw new Error('INVALID_CREDENTIALS')
     const current = await db.getVault(user.id)
     if (!current) throw new Error('VAULT_MISSING')
@@ -418,13 +372,19 @@ export const pushVaultFn = createServerFn({ method: 'POST' })
     }
     const now = Date.now()
     const nextVersion = current.version + 1
-    await db.upsertVault({
-      user_id: user.id,
-      ciphertext: data.ciphertext,
-      nonce: data.nonce,
-      version: nextVersion,
-      updated_at: now,
-    })
+    const updated = await db.updateVaultIfVersion(
+      {
+        user_id: user.id,
+        ciphertext: data.ciphertext,
+        nonce: data.nonce,
+        version: nextVersion,
+        updated_at: now,
+      },
+      current.version,
+    )
+    // A writer that read the same version raced us. Never report success for a
+    // save that was overwritten before it landed.
+    if (!updated) throw new Error('CONFLICT')
     return { version: nextVersion, updatedAt: now }
   })
 
@@ -433,10 +393,12 @@ export const rotateFn = createServerFn({ method: 'POST' })
   .validator(
     z.object({
       currentAuthHash: authHashSchema,
+      baseVersion: z.number().int().min(1),
       kdf: kdfSchema,
       authHash: authHashSchema,
       ...vaultPayload,
       identity: z.object(identityPayload).optional(),
+      recovery: z.object(recoveryPayload).optional(),
     }),
   )
   .handler(async ({ data }) => {
@@ -445,11 +407,200 @@ export const rotateFn = createServerFn({ method: 'POST' })
     // Re-keying changes the verifier itself, so require proof of the current
     // password in the same request. A stolen session cannot rotate the account
     // out from under its owner.
-    const verified = await verifyCredentials(user.handle, data.currentAuthHash)
+    const verified = await verifyCredentials(
+      user.handle,
+      data.currentAuthHash,
+      reauthScope(user.id),
+    )
     if (verified.user.id !== user.id) throw new Error('INVALID_CREDENTIALS')
 
     const current = await db.getVault(user.id)
     if (!current) throw new Error('VAULT_MISSING')
+    // The client re-encrypted the snapshot it last saw. Do not rotate over a
+    // save from another device that landed since then.
+    if (current.version !== data.baseVersion) throw new Error('CONFLICT')
+
+    const existingIdentity = await db.getIdentity(user.id)
+    if (existingIdentity && !data.identity) throw new Error('IDENTITY_REQUIRED')
+    if (data.identity) {
+      if (!existingIdentity) throw new Error('IDENTITY_MISSING')
+      if (existingIdentity.public_key !== data.identity.publicKey) {
+        throw new Error('IDENTITY_CHANGED')
+      }
+    }
+
+    const existingRecovery = await db.getVaultRecovery(user.id)
+    if (existingRecovery && !data.recovery) throw new Error('RECOVERY_REQUIRED')
+
+    const now = Date.now()
+    const nextVersion = current.version + 1
+    await db.rotateUserKeys({
+      userId: user.id,
+      kdf: JSON.stringify(data.kdf),
+      authHash: session.sha256Hex(data.authHash),
+      expectedVersion: current.version,
+      vault: {
+        user_id: user.id,
+        ciphertext: data.ciphertext,
+        nonce: data.nonce,
+        version: nextVersion,
+        updated_at: now,
+      },
+      identity: data.identity
+        ? {
+            publicKey: data.identity.publicKey,
+            ciphertext: data.identity.ciphertext,
+            nonce: data.identity.nonce,
+            updatedAt: now,
+          }
+        : undefined,
+      recovery: data.recovery
+        ? {
+            user_id: user.id,
+            auth_hash: session.sha256Hex(data.recovery.authHash),
+            ciphertext: data.recovery.ciphertext,
+            nonce: data.recovery.nonce,
+            created_at: existingRecovery?.created_at ?? now,
+            updated_at: now,
+          }
+        : undefined,
+      // A password change must end every other session. A cookie stolen before
+      // the change should not survive it for the rest of its 30-day lifetime.
+      // The current tab gets a fresh cookie below.
+      clearSessions: true,
+    })
+    await session.startSession(user.id)
+    return { version: nextVersion, updatedAt: now }
+  })
+
+async function verifyVaultRecoveryCredentials(handleInput: string, recoveryAuthHash: string) {
+  const { db, session } = await store()
+  const handle = handleInput.trim().toLowerCase()
+  const now = Date.now()
+  const bucket = `vault-recovery:${handle}`
+  const address = abuseAddress()
+  const addressBucket = address ? `vault-recovery-ip:${address}` : null
+
+  if (await db.isRateLimited(bucket, now)) throw new Error('RATE_LIMITED')
+  if (addressBucket && (await db.isRateLimited(addressBucket, now, 40))) {
+    throw new Error('RATE_LIMITED')
+  }
+
+  const user = await db.findUserByHandle(handle)
+  const recovery = user ? await db.getVaultRecovery(user.id) : undefined
+  const digest = session.sha256Hex(recoveryAuthHash)
+  const matches = session.constantTimeEqual(recovery?.auth_hash ?? DUMMY_AUTH_HASH, digest)
+  if (!user || !recovery || !matches) {
+    await db.recordFailure(bucket, now, WINDOW_MS)
+    if (addressBucket) await db.recordFailure(addressBucket, now, WINDOW_MS)
+    throw new Error('INVALID_VAULT_RECOVERY_KEY')
+  }
+
+  await db.clearFailures(bucket)
+  return { db, session, user, recovery }
+}
+
+export const getVaultRecoveryStatusFn = createServerFn({ method: 'GET' }).handler(async () => {
+  const { db, session } = await store()
+  const user = await session.requireUser()
+  const recovery = await db.getVaultRecovery(user.id)
+  return {
+    configured: Boolean(recovery),
+    updatedAt: recovery?.updated_at ?? null,
+  }
+})
+
+export const saveVaultRecoveryFn = createServerFn({ method: 'POST' })
+  .validator(z.object({ currentAuthHash: authHashSchema, ...recoveryPayload }))
+  .handler(async ({ data }) => {
+    const { db, session } = await store()
+    const user = await session.requireUser()
+    const verified = await verifyCredentials(
+      user.handle,
+      data.currentAuthHash,
+      reauthScope(user.id),
+    )
+    if (verified.user.id !== user.id) throw new Error('INVALID_CREDENTIALS')
+    const existing = await db.getVaultRecovery(user.id)
+    const now = Date.now()
+    await db.upsertVaultRecovery({
+      user_id: user.id,
+      auth_hash: session.sha256Hex(data.authHash),
+      ciphertext: data.ciphertext,
+      nonce: data.nonce,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    })
+    return { configured: true, updatedAt: now }
+  })
+
+/**
+ * Step 1 of master-password recovery: prove knowledge of the recovery key and
+ * receive the wrapped vault key, encrypted vault, and encrypted sharing
+ * identity so the browser can re-wrap everything under the new password.
+ */
+export const beginVaultRecoveryFn = createServerFn({ method: 'POST' })
+  .validator(z.object({ handle: handleSchema, recoveryAuthHash: authHashSchema }))
+  .handler(async ({ data }) => {
+    const { db, user, recovery } = await verifyVaultRecoveryCredentials(
+      data.handle,
+      data.recoveryAuthHash,
+    )
+    const vault = await db.getVault(user.id)
+    if (!vault) throw new Error('VAULT_MISSING')
+    const identity = await db.getIdentity(user.id)
+    return {
+      handle: user.handle,
+      kdf: JSON.parse(user.kdf) as KdfConfig,
+      recovery: {
+        ciphertext: recovery.ciphertext,
+        nonce: recovery.nonce,
+      },
+      vault: {
+        ciphertext: vault.ciphertext,
+        nonce: vault.nonce,
+        version: vault.version,
+        updatedAt: vault.updated_at,
+      },
+      identity: identity
+        ? {
+            publicKey: identity.public_key,
+            ciphertext: identity.ciphertext,
+            nonce: identity.nonce,
+            createdAt: identity.created_at,
+            updatedAt: identity.updated_at,
+          }
+        : null,
+    }
+  })
+
+/**
+ * Step 2 of master-password recovery: atomically replace the master-password
+ * verifier, KDF salt, encrypted vault, sharing identity envelope, and recovery
+ * key envelope, then issue a fresh session.
+ */
+export const finishVaultRecoveryFn = createServerFn({ method: 'POST' })
+  .validator(
+    z.object({
+      handle: handleSchema,
+      recoveryAuthHash: authHashSchema,
+      baseVersion: z.number().int().min(1),
+      kdf: kdfSchema,
+      authHash: authHashSchema,
+      ...vaultPayload,
+      identity: z.object(identityPayload).optional(),
+      recovery: z.object(recoveryPayload),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { db, session, user, recovery } = await verifyVaultRecoveryCredentials(
+      data.handle,
+      data.recoveryAuthHash,
+    )
+
+    const current = await db.getVault(user.id)
+    if (!current) throw new Error('VAULT_MISSING')
+    if (current.version !== data.baseVersion) throw new Error('RECOVERY_CONFLICT')
 
     const existingIdentity = await db.getIdentity(user.id)
     if (existingIdentity && !data.identity) throw new Error('IDENTITY_REQUIRED')
@@ -466,6 +617,7 @@ export const rotateFn = createServerFn({ method: 'POST' })
       userId: user.id,
       kdf: JSON.stringify(data.kdf),
       authHash: session.sha256Hex(data.authHash),
+      expectedVersion: current.version,
       vault: {
         user_id: user.id,
         ciphertext: data.ciphertext,
@@ -481,8 +633,26 @@ export const rotateFn = createServerFn({ method: 'POST' })
             updatedAt: now,
           }
         : undefined,
+      recovery: {
+        user_id: user.id,
+        auth_hash: session.sha256Hex(data.recovery.authHash),
+        ciphertext: data.recovery.ciphertext,
+        nonce: data.recovery.nonce,
+        created_at: recovery.created_at,
+        updated_at: now,
+      },
+      clearSessions: true,
     })
-    return { version: nextVersion, updatedAt: now }
+
+    await db.clearFailures(`login:${user.handle}`)
+    await db.clearFailures(`reauth:${user.id}`)
+    await session.startSession(user.id)
+
+    return {
+      handle: user.handle,
+      version: nextVersion,
+      updatedAt: now,
+    }
   })
 
 /**

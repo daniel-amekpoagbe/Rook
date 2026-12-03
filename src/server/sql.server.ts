@@ -328,9 +328,6 @@ async function migrate(sql: SqlDatabase): Promise<void> {
   await sql.exec(SCHEMA_SQL)
 
   if (sql.dialect === 'postgres') {
-    // WebAuthn signature counters are unsigned 32-bit values and can exceed
-    // PostgreSQL's signed 32-bit INTEGER range.
-    await sql.exec('ALTER TABLE passkeys ALTER COLUMN counter TYPE BIGINT')
     // The app connects as the table owner, which bypasses row-level security.
     // The Data API roles get no policies and no grants, so a public anon key
     // cannot read ciphertext, verifiers, or session hashes.
@@ -353,9 +350,7 @@ BEGIN
     'shares',
     'user_identities',
     'recipient_shares',
-    'passkeys',
-    'webauthn_challenges',
-    'passkey_recovery'
+    'vault_recovery'
   ]
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);

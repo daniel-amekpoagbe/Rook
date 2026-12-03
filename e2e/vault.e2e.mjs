@@ -2,7 +2,6 @@ import { BASE, artifactPath, launchBrowser } from './helpers.mjs'
 
 const HANDLE = process.env.HANDLE ?? `e2e.${Date.now().toString().slice(-6)}@example.com`
 const MASTER = 'mango-otter-vinyl-harbor-cobalt'
-const TOTP_SECRET = 'JBSWY3DPEHPK3PXP'
 
 const t0 = Date.now()
 const log = (...args) => console.log(`• [${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...args)
@@ -12,13 +11,8 @@ const context = await browser.newContext({ viewport: { width: 1280, height: 800 
 const page = await context.newPage()
 
 const consoleErrors = []
-const requestBodies = []
 page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()) })
 page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`))
-page.on('request', (request) => {
-  const body = request.postData()
-  if (body) requestBodies.push(body)
-})
 page.on('response', (r) => { if (r.status() >= 400) console.log('  ✗ response', r.status(), r.request().method(), r.url().slice(0, 120)) })
 
 try {
@@ -42,13 +36,38 @@ try {
   await page.waitForSelector('text=Your vault is unlocked', { timeout: 180000 })
   log('vault created and unlocked')
 
+  const emptyBody = await page.locator('body').innerText()
+  if (emptyBody.includes('⌘') || emptyBody.includes('Cmd/Ctrl')) {
+    throw new Error('keyboard shortcut hints are still rendered')
+  }
+  if (/authenticator|two-factor|2FA/i.test(emptyBody)) {
+    throw new Error('authenticator or 2FA UI is still rendered')
+  }
+  await page.keyboard.press('Control+K')
+  const searchFocused = await page.evaluate(
+    () => document.activeElement?.getAttribute('aria-label') === 'Search vault',
+  )
+  if (searchFocused) throw new Error('Ctrl+K still focuses the search field')
+  await page.keyboard.press('Control+L')
+  if (!(await page.getByText('Your vault is unlocked').isVisible())) {
+    throw new Error('Ctrl+L still locks the vault')
+  }
+  log('keyboard shortcut hints and handlers are gone')
+
   await page.getByRole('main').getByRole('button', { name: 'Login', exact: true }).click()
   await page.waitForSelector('input[name="title"]', { timeout: 10000 })
+  const editorBody = await page.locator('body').innerText()
+  if (editorBody.includes('⌘') || editorBody.includes('Cmd/Ctrl')) {
+    throw new Error('keyboard shortcut hints are still rendered in the editor')
+  }
+  if (/authenticator|two-factor|2FA/i.test(editorBody)) {
+    throw new Error('authenticator or 2FA fields are still rendered in the editor')
+  }
   await page.fill('input[name="title"]', 'GitHub')
   await page.fill('input[name="username"]', 'daniel@example.com')
   await page.fill('input[name="password"]', 'Tr0ub4dor&3-correct-horse')
   await page.fill('input[name="url"]', 'https://github.com/login')
-  await page.fill('textarea[name="notes"]', 'Personal account, 2FA enabled.')
+  await page.fill('textarea[name="notes"]', 'Personal account.')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await page.waitForSelector('h2:has-text("GitHub")', { timeout: 20000 })
   log('entry saved, detail view rendered')
@@ -58,39 +77,7 @@ try {
 
   await page.getByRole('button', { name: 'Security audit', exact: true }).click()
   await page.waitForSelector('text=Security audit', { timeout: 10000 })
-  await page.waitForSelector('text=No one-time password set up', { timeout: 5000 })
-  log('audit flags the missing 2FA')
-  await page.keyboard.press('Escape')
-  await page.waitForTimeout(300)
-
-  await page.getByRole('button', { name: 'Edit', exact: true }).click()
-  await page.waitForSelector('input[name="totp"]', { timeout: 10000 })
-  await page.fill('input[name="totp"]', TOTP_SECRET)
-  await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await page.waitForSelector('[data-testid="totp-code"]', { timeout: 10000 })
-  const detailCode = (await page.locator('[data-testid="totp-code"]').first().innerText()).trim()
-  if (!/^\d{3} \d{3}$/.test(detailCode)) throw new Error(`unexpected TOTP code: ${detailCode}`)
-  if ((await page.content()).includes(TOTP_SECRET)) {
-    throw new Error('plaintext authenticator secret is in the DOM')
-  }
-  log('authenticator secret saved and a live code rendered')
-
-  await page.getByRole('button', { name: /Authenticator/ }).click()
-  const authenticator = page.getByRole('dialog', { name: 'Authenticator' })
-  await authenticator.waitFor({ timeout: 10000 })
-  await authenticator.locator('[data-testid="authenticator-code"]').first().waitFor({ timeout: 10000 })
-  const modalCode = (
-    await authenticator.locator('[data-testid="authenticator-code"]').first().innerText()
-  ).trim()
-  if (!/^\d{3} \d{3}$/.test(modalCode)) throw new Error(`unexpected authenticator code: ${modalCode}`)
-  if ((await page.content()).includes(TOTP_SECRET)) {
-    throw new Error('plaintext authenticator secret is in the authenticator dialog')
-  }
-  if (requestBodies.some((body) => body.includes(TOTP_SECRET))) {
-    throw new Error('plaintext authenticator secret reached the network')
-  }
-  log('authenticator dialog shows the code without exposing the secret')
-  await page.screenshot({ path: artifactPath('e2e-authenticator.png') })
+  log('security audit opens')
   await page.keyboard.press('Escape')
   await page.waitForTimeout(300)
   await page.screenshot({ path: artifactPath('e2e-vault.png') })
@@ -116,11 +103,8 @@ try {
   log('correct password decrypts the persisted vault')
 
   await page.getByText('GitHub', { exact: true }).click()
-  await page.waitForSelector('[data-testid="totp-code"]', { timeout: 10000 })
-  if ((await page.content()).includes(TOTP_SECRET)) {
-    throw new Error('plaintext authenticator secret is in the DOM after unlock')
-  }
-  log('authenticator secret survives lock/unlock without appearing in the DOM')
+  await page.waitForSelector('h2:has-text("GitHub")', { timeout: 10000 })
+  log('login persists across lock/unlock')
 
   await page.getByRole('button', { name: 'New item' }).click()
   await page.getByRole('menuitem', { name: 'Login' }).click()

@@ -7,7 +7,6 @@ import {
   type GeneratorOptions,
 } from '~/lib/generator'
 import type { Entry, EntryType } from '~/lib/vault'
-import { parseTotp } from '~/lib/totp'
 import { Icon, Modal, StrengthMeter, cx, useCopyToClipboard } from './ui'
 
 export const TYPE_META: Record<EntryType, { label: string; icon: string }> = {
@@ -243,7 +242,6 @@ function emptyDraft(type: EntryType): Entry {
     title: '',
     tags: [],
     favorite: false,
-    twoFactor: type === 'login' ? 'off' : undefined,
     createdAt: now,
     updatedAt: now,
   }
@@ -263,9 +261,6 @@ export function EntryForm({
   const [draft, setDraft] = useState<Entry>(entry)
   const [tagText, setTagText] = useState(entry.tags.join(', '))
   const [generatorOpen, setGeneratorOpen] = useState(initialGeneratorOpen)
-  const [totpError, setTotpError] = useState<string | null>(null)
-  const hasTotp = draft.type === 'login' && Boolean(draft.totp?.trim() && parseTotp(draft.totp))
-  const twoFactorState = hasTotp ? 'on' : (draft.twoFactor ?? 'off')
 
   const set = <K extends keyof Entry>(key: K, value: Entry[K]) =>
     setDraft((prev) => ({ ...prev, [key]: value }))
@@ -282,15 +277,9 @@ export function EntryForm({
   function submit() {
     const title = draft.title.trim()
     if (!title) return
-    if (draft.type === 'login' && draft.totp?.trim() && !parseTotp(draft.totp)) {
-      setTotpError('Enter a valid base32 secret or otpauth:// URI.')
-      return
-    }
-    setTotpError(null)
     onSave({
       ...draft,
       title,
-      twoFactor: hasTotp ? 'on' : draft.twoFactor,
       tags: tagText
         .split(',')
         .map((tag) => tag.trim())
@@ -303,17 +292,6 @@ export function EntryForm({
   useEffect(() => {
     setGeneratorOpen(initialGeneratorOpen)
   }, [initialGeneratorOpen, entry.id])
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-        event.preventDefault()
-        submit()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  })
 
   return (
     <div className="flex h-full flex-col">
@@ -419,73 +397,6 @@ export function EntryForm({
                     autoCapitalize="none"
                     spellCheck={false}
                   />
-                </div>
-                <div>
-                  <Label htmlFor="entry-totp">Authenticator secret</Label>
-                  <PasswordInput
-                    id="entry-totp"
-                    name="totp"
-                    value={draft.totp ?? ''}
-                    onChange={(value) => {
-                      set('totp', value)
-                      setTotpError(null)
-                    }}
-                    placeholder="e.g. JBSWY3DPEHPK3PXP"
-                    autoComplete="off"
-                    revealLabel="authenticator secret"
-                  />
-                  {totpError ? (
-                    <p className="mt-1 text-[11px] text-danger">{totpError}</p>
-                  ) : (
-                    <p className="mt-1 text-[11px] text-faint">Base32 secret or an otpauth:// link.</p>
-                  )}
-                </div>
-
-                <div className="rounded-lg border border-line bg-surface-2 px-3 py-2.5">
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                    <p className="text-[12px] font-medium text-ink">Two-factor authentication</p>
-                    <div
-                      role="group"
-                      aria-label="Two-factor authentication"
-                      className="flex shrink-0 rounded-md border border-line bg-surface p-0.5"
-                    >
-                      {(
-                        [
-                          ['on', 'On'],
-                          ['off', 'Off'],
-                          ['unavailable', 'Not offered'],
-                        ] as const
-                      ).map(([value, label]) => (
-                        <button
-                          key={value}
-                          type="button"
-                          aria-pressed={twoFactorState === value}
-                          onClick={() => set('twoFactor', value)}
-                          disabled={hasTotp && value !== 'on'}
-                          className={cx(
-                            'h-7 rounded px-2 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40',
-                            twoFactorState === value
-                              ? 'bg-accent-soft text-accent'
-                              : 'text-muted hover:text-ink',
-                          )}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  {hasTotp && (
-                    <p className="mt-2 text-[11px] text-faint">A secret is saved, so this stays on.</p>
-                  )}
-                  <label className="mt-2.5 flex cursor-pointer items-center gap-2 border-t border-line pt-2.5 text-[11.5px] text-muted">
-                    <input
-                      type="checkbox"
-                      checked={draft.auditIgnored ?? false}
-                      onChange={(event) => set('auditIgnored', event.target.checked)}
-                      className="size-3.5 accent-[var(--primary)]"
-                    />
-                    Ignore this item in the security audit
-                  </label>
                 </div>
               </div>
             </Section>
@@ -618,9 +529,6 @@ export function EntryForm({
             />
           </Section>
 
-          <p className="text-center text-[11px] text-faint">
-            <span className="kbd">⌘</span> <span className="kbd">↵</span> to save
-          </p>
         </div>
       </div>
 

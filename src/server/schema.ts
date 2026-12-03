@@ -72,33 +72,13 @@ export const SCHEMA_SQL = `
     expires_at           BIGINT NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS passkeys (
-    id            TEXT PRIMARY KEY,
-    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    credential_id TEXT NOT NULL UNIQUE,
-    public_key    TEXT NOT NULL,
-    counter       BIGINT NOT NULL DEFAULT 0,
-    transports    TEXT NOT NULL DEFAULT '[]',
-    device_type   TEXT NOT NULL DEFAULT 'singleDevice',
-    backed_up     INTEGER NOT NULL DEFAULT 0,
-    aaguid        TEXT NOT NULL DEFAULT '',
-    name          TEXT NOT NULL,
-    created_at    BIGINT NOT NULL,
-    last_used_at  BIGINT
-  );
-
-  CREATE TABLE IF NOT EXISTS webauthn_challenges (
-    id         TEXT PRIMARY KEY,
-    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind       TEXT NOT NULL,
-    challenge  TEXT NOT NULL,
-    expires_at BIGINT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS passkey_recovery (
+  CREATE TABLE IF NOT EXISTS vault_recovery (
     user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    code_hash  TEXT NOT NULL,
-    created_at BIGINT NOT NULL
+    auth_hash  TEXT NOT NULL,
+    ciphertext TEXT NOT NULL,
+    nonce      TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
   );
 
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -112,7 +92,4 @@ export const SCHEMA_SQL = `
     ON recipient_shares(recipient_id, expires_at);
   CREATE INDEX IF NOT EXISTS idx_recipient_shares_expires
     ON recipient_shares(expires_at);
-  CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
-  CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user ON webauthn_challenges(user_id, kind);
-  CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ON webauthn_challenges(expires_at);
 `

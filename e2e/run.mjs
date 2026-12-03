@@ -13,27 +13,11 @@ const artifacts = process.env.E2E_ARTIFACTS ?? join(root, 'e2e', 'artifacts')
 
 await mkdir(artifacts, { recursive: true })
 
-// WebAuthn RP IDs must be domain names. localhost is a secure context and a
-// valid RP ID, while 127.0.0.1 is not. The rest of the suite stays on the
-// loopback address so existing tests do not change origins.
-function passkeyOrigin(value) {
-  try {
-    const url = new URL(value)
-    if (url.hostname === '127.0.0.1' || url.hostname === '[::1]' || url.hostname === '::1') {
-      url.hostname = 'localhost'
-      return url.origin
-    }
-  } catch {
-    // Fall through to the supplied value; the flow will report a clear error.
-  }
-  return value
-}
-
-const passkeyBase = passkeyOrigin(externalBase ?? `http://127.0.0.1:${port}`)
-
 const scripts = [
   { file: 'e2e/vault.e2e.mjs' },
-  { file: 'e2e/passkey.e2e.mjs', env: { BASE_URL: passkeyBase } },
+  { file: 'e2e/recovery.e2e.mjs' },
+  { file: 'e2e/session-revocation.e2e.mjs' },
+  { file: 'e2e/login-lockout.e2e.mjs' },
   { file: 'e2e/import.e2e.mjs' },
   { file: 'e2e/history-trash.e2e.mjs' },
   { file: 'e2e/polish.e2e.mjs' },

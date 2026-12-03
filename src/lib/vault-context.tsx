@@ -8,10 +8,6 @@ import {
   type ReactNode,
 } from 'react'
 import {
-  startAuthentication,
-  type PublicKeyCredentialRequestOptionsJSON,
-} from '@simplewebauthn/browser'
-import {
   authProof,
   deriveAuthKey,
   deriveMasterKey,
@@ -38,6 +34,7 @@ import {
   mergeVaultData,
   openVault,
   openVaultWithFallback,
+  openVaultWithFallbackForUnlock,
   sealVault,
   touch,
   upsertEntry,
@@ -48,10 +45,16 @@ import {
   type VaultData,
 } from './vault'
 import {
+  generateVaultRecoveryKey,
+  openVaultKeyFromRecovery,
+  sealVaultKeyForRecovery,
+  vaultRecoveryAuthProof,
+} from './vault-recovery'
+import {
+  beginVaultRecoveryFn,
   createIdentityFn,
   deleteRecipientSharesForEntryFn,
-  finishPasskeyLoginFn,
-  finishPasskeyRecoveryFn,
+  finishVaultRecoveryFn,
   getIdentityFn,
   kdfFn,
   loginFn,
@@ -61,6 +64,7 @@ import {
   pushVaultFn,
   registerFn,
   rotateFn,
+  saveVaultRecoveryFn,
   verifyAuthFn,
 } from '~/server/api'
 
@@ -95,14 +99,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   UNAUTHENTICATED: 'Your session expired. Unlock again.',
   CONFLICT: 'This vault changed in another session. Resolve the conflict before saving.',
   VAULT_MISSING: 'No vault found for this account.',
-  PASSKEY_CHALLENGE_EXPIRED: 'That passkey request expired. Unlock again.',
-  PASSKEY_REGISTRATION_FAILED: 'The passkey could not be registered. Try again.',
-  PASSKEY_LOGIN_FAILED: 'Passkey verification failed. Unlock again.',
-  PASSKEY_NOT_FOUND: 'That passkey is not registered for this account.',
-  PASSKEY_ALREADY_REGISTERED: 'That passkey is already registered.',
-  INVALID_RECOVERY_CODE: 'That recovery code is not valid.',
-  RECOVERY_UNAVAILABLE: 'No recovery code is available for this account.',
-  WEBAUTHN_CONFIG: 'Passkeys are not configured correctly on the server.',
+  INVALID_VAULT_RECOVERY_KEY: 'That recovery key is not valid for this account.',
+  RECOVERY_REQUIRED: 'Your recovery key must be updated when changing the master password.',
+  RECOVERY_CONFLICT: 'Your vault changed during recovery. Start the reset again.',
   ENTRY_NOT_FOUND: 'That item no longer exists.',
   RECIPIENT_NOT_FOUND: 'No Rook account uses that handle.',
   RECIPIENT_SELF: 'You already own this item.',
@@ -127,21 +126,6 @@ const ERROR_MESSAGES: Record<string, string> = {
 }
 
 export function friendlyError(error: unknown): string {
-  if (error instanceof Error) {
-    if (error.name === 'NotAllowedError' || error.name === 'AbortError') {
-      return 'Passkey verification was canceled.'
-    }
-    if (error.name === 'SecurityError') {
-      return 'Passkeys require HTTPS or localhost.'
-    }
-    if (error.name === 'InvalidStateError') {
-      return 'That passkey is already registered.'
-    }
-    if (error.name === 'NotSupportedError') {
-      return 'This browser or authenticator does not support passkeys.'
-    }
-  }
-
   const message = error instanceof Error ? error.message : String(error)
   if (ERROR_MESSAGES[message]) return ERROR_MESSAGES[message]
 
@@ -191,6 +175,9 @@ interface TabSession {
   masterKey: string
   vaultKey: string
   kdf: KdfConfig
+  // Kept until the user acknowledges the new key so a refresh before saving
+  // does not silently lose it. It is cleared on lock just like the vault keys.
+  pendingRecoveryKey?: string
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -237,23 +224,60 @@ function readTabSession(): TabSession | null {
       masterKey: parsed.masterKey,
       vaultKey: parsed.vaultKey,
       kdf: parsed.kdf,
+      pendingRecoveryKey:
+        typeof parsed.pendingRecoveryKey === 'string' ? parsed.pendingRecoveryKey : undefined,
     }
   } catch {
     return null
   }
 }
 
-function writeTabSession(secrets: Secrets, kdf: KdfConfig, handle: string) {
+function writeTabSession(
+  secrets: Secrets,
+  kdf: KdfConfig,
+  handle: string,
+  pendingRecoveryKey?: string | null,
+) {
   try {
+    const existing = readTabSession()
+    const pending =
+      pendingRecoveryKey !== undefined
+        ? pendingRecoveryKey
+        : existing?.handle === handle
+          ? existing.pendingRecoveryKey
+          : undefined
     const payload: TabSession = {
       handle,
       masterKey: bytesToBase64(secrets.masterKey),
       vaultKey: bytesToBase64(secrets.vaultKey),
       kdf,
+      ...(pending ? { pendingRecoveryKey: pending } : {}),
     }
     sessionStorage.setItem(TAB_SESSION_KEY, JSON.stringify(payload))
   } catch {
     // A blocked or full session store still leaves this page unlocked.
+  }
+}
+
+/**
+ * A newly issued recovery key is kept in the tab session until the user
+ * acknowledges it, so a refresh cannot silently lose a key that was shown only
+ * once. It is cleared on lock just like the vault keys.
+ */
+
+/** Forget a previously issued key after the user confirms they saved it. */
+function clearStoredPendingRecoveryKey() {
+  try {
+    const raw = sessionStorage.getItem(TAB_SESSION_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (parsed && typeof parsed === 'object' && 'pendingRecoveryKey' in parsed) {
+        delete parsed.pendingRecoveryKey
+        sessionStorage.setItem(TAB_SESSION_KEY, JSON.stringify(parsed))
+      }
+    }
+  } catch {
+    // The in-memory dismissal still hides the key for this page.
   }
 }
 
@@ -279,19 +303,6 @@ interface SaveWaiter {
   reject: (error: unknown) => void
 }
 
-interface PendingSecrets {
-  masterKey: Uint8Array
-  kdf: KdfConfig
-  handle: string
-}
-
-export interface PendingPasskey {
-  challengeId: string
-  options: PublicKeyCredentialRequestOptionsJSON
-  recoveryChallengeId: string | null
-  handle: string
-}
-
 interface VaultContextValue {
   status: Status
   handle: string | null
@@ -299,23 +310,27 @@ interface VaultContextValue {
   sync: SyncState
   error: string | null
   conflict: VaultConflict | null
-  pendingPasskey: PendingPasskey | null
+  newlyIssuedRecoveryKey: string | null
+  dismissNewlyIssuedRecoveryKey: () => void
   resolveConflict: (choice: ConflictChoice) => Promise<void>
   lastSyncedAt: number | null
   autoLockMinutes: number
   setAutoLockMinutes: (minutes: number) => void
-  register: (handle: string, password: string) => Promise<void>
+  register: (handle: string, password: string) => Promise<string>
   unlock: (handle: string, password: string) => Promise<void>
-  completePasskeyUnlock: () => Promise<void>
-  completeRecoveryUnlock: (code: string) => Promise<void>
-  cancelPasskeyUnlock: () => void
+  recoverMasterPassword: (
+    handle: string,
+    recoveryKey: string,
+    nextPassword: string,
+  ) => Promise<string>
+  rotateVaultRecoveryKey: (currentPassword: string) => Promise<string>
   lock: () => void
   signOut: () => Promise<void>
   mutate: (change: (data: VaultData) => VaultData) => void
   ensureIdentity: () => Promise<Identity>
   deleteEntryPermanently: (entryId: string) => Promise<void>
   retrySave: () => void
-  changeMasterPassword: (current: string, next: string) => Promise<void>
+  changeMasterPassword: (current: string, next: string) => Promise<string>
   exportBackup: () => EncryptedVault | null
   exportCsv: () => string | null
   importBackup: (json: string, password: string) => Promise<void>
@@ -338,9 +353,14 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const [sync, setSync] = useState<SyncState>('idle')
   const [error, setError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<VaultConflict | null>(null)
-  const [pendingPasskey, setPendingPasskey] = useState<PendingPasskey | null>(null)
+  const [newlyIssuedRecoveryKey, setNewlyIssuedRecoveryKey] = useState<string | null>(null)
+  const newlyIssuedRecoveryKeyRef = useRef<string | null>(null)
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
   const [autoLockMinutes, setAutoLockMinutesState] = useState(60)
+
+  useEffect(() => {
+    newlyIssuedRecoveryKeyRef.current = newlyIssuedRecoveryKey
+  }, [newlyIssuedRecoveryKey])
 
   const secretsRef = useRef<Secrets | null>(null)
   const dataRef = useRef<VaultData | null>(null)
@@ -348,8 +368,6 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const versionRef = useRef(0)
   const pendingRef = useRef<VaultData | null>(null)
   const conflictRef = useRef<ConflictSnapshot | null>(null)
-  const pendingPasskeyRef = useRef<PendingPasskey | null>(null)
-  const pendingSecretsRef = useRef<PendingSecrets | null>(null)
   const savingRef = useRef(false)
   const saveWaitersRef = useRef<SaveWaiter[]>([])
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -375,14 +393,6 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       if (error) waiter.reject(error)
       else waiter.resolve()
     }
-  }, [])
-
-  const clearPendingPasskey = useCallback(() => {
-    const pending = pendingSecretsRef.current
-    if (pending) pending.masterKey.fill(0)
-    pendingSecretsRef.current = null
-    pendingPasskeyRef.current = null
-    setPendingPasskey(null)
   }, [])
 
   /**
@@ -486,7 +496,6 @@ export function VaultProvider({ children }: { children: ReactNode }) {
 
   const lock = useCallback(() => {
     clearTabSession()
-    clearPendingPasskey()
     clearSaveRetry()
     retryAttemptRef.current = 0
     settleSaveWaiters(new Error('Vault is locked'))
@@ -502,9 +511,11 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     versionRef.current = 0
     setData(null)
     setConflict(null)
+    newlyIssuedRecoveryKeyRef.current = null
+    setNewlyIssuedRecoveryKey(null)
     setStatus('locked')
     setSync('idle')
-  }, [clearPendingPasskey, clearSaveRetry, settleSaveWaiters])
+  }, [clearSaveRetry, settleSaveWaiters])
 
   // Idle auto-lock
   useEffect(() => {
@@ -813,11 +824,16 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     async (masterKey: Uint8Array, kdf: KdfConfig, userHandle: string) => {
       const vaultKey = deriveVaultKey(masterKey)
       const normalizedHandle = userHandle.trim().toLowerCase()
+      const storedSession = readTabSession()
+      const pendingRecoveryKey =
+        storedSession?.handle === normalizedHandle
+          ? (storedSession.pendingRecoveryKey ?? newlyIssuedRecoveryKeyRef.current)
+          : newlyIssuedRecoveryKeyRef.current
       try {
         const remote = await pullVaultFn()
         if (!remote) throw new Error('VAULT_MISSING')
 
-        const decrypted = openVaultWithFallback(
+        const opened = openVaultWithFallbackForUnlock(
           {
             version: VAULT_FORMAT_VERSION,
             kdf,
@@ -827,6 +843,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
           },
           vaultKey,
         )
+        const decrypted = opened.data
 
         identityGenerationRef.current += 1
         identityRef.current = null
@@ -847,7 +864,22 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         setStatus('unlocked')
         setSync('saved')
         setLastSyncedAt(remote.updatedAt)
-        writeTabSession({ masterKey, vaultKey }, kdf, normalizedHandle)
+        writeTabSession(
+          { masterKey, vaultKey },
+          kdf,
+          normalizedHandle,
+          pendingRecoveryKey ?? undefined,
+        )
+        if (pendingRecoveryKey) {
+          newlyIssuedRecoveryKeyRef.current = pendingRecoveryKey
+          setNewlyIssuedRecoveryKey(pendingRecoveryKey)
+        }
+        if (opened.needsRewrite) {
+          // Persist migrations (for example, stripping removed TOTP and 2FA
+          // fields) instead of leaving the old plaintext in the stored blob.
+          pendingRef.current = decrypted
+          void flushSaves()
+        }
         void loadIdentity(normalizedHandle, vaultKey).catch(() => {
           // Sharing is optional for unlocking. The next share action retries.
         })
@@ -857,7 +889,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         throw caught
       }
     },
-    [clearSaveRetry, loadIdentity],
+    [clearSaveRetry, flushSaves, loadIdentity],
   )
 
   finishUnlockRef.current = finishUnlock
@@ -931,25 +963,37 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const register = useCallback(async (userHandle: string, password: string) => {
+  const register = useCallback(async (userHandle: string, password: string): Promise<string> => {
     setError(null)
-    clearPendingPasskey()
+    const normalizedHandle = userHandle.trim().toLowerCase()
     const kdf = newKdfConfig()
     const masterKey = await deriveMasterKey(password, kdf)
     const vaultKey = deriveVaultKey(masterKey)
     const authKey = deriveAuthKey(masterKey)
     const payload = emptyVault()
     const sealed = sealVault(payload, vaultKey, kdf)
+    const recoveryKey = generateVaultRecoveryKey()
+    const sealedRecovery = sealVaultKeyForRecovery(vaultKey, recoveryKey, normalizedHandle)
 
-    const result = await registerFn({
-      data: {
-        handle: userHandle,
-        kdf,
-        authHash: authProof(authKey),
-        ciphertext: sealed.ciphertext,
-        nonce: sealed.nonce,
-      },
-    })
+    let result: { handle: string; version: number }
+    try {
+      result = await registerFn({
+        data: {
+          handle: userHandle,
+          kdf,
+          authHash: authProof(authKey),
+          ciphertext: sealed.ciphertext,
+          nonce: sealed.nonce,
+          recovery: sealedRecovery,
+        },
+      })
+    } catch (caught) {
+      masterKey.fill(0)
+      vaultKey.fill(0)
+      throw caught
+    } finally {
+      authKey.fill(0)
+    }
 
     identityGenerationRef.current += 1
     identityRef.current = null
@@ -966,19 +1010,21 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     setConflict(null)
     handleRef.current = result.handle
     setHandle(result.handle)
+    newlyIssuedRecoveryKeyRef.current = recoveryKey
+    setNewlyIssuedRecoveryKey(recoveryKey)
     setStatus('unlocked')
     setSync('saved')
     setLastSyncedAt(Date.now())
-    writeTabSession({ masterKey, vaultKey }, kdf, result.handle)
+    writeTabSession({ masterKey, vaultKey }, kdf, result.handle, recoveryKey)
     void loadIdentity(result.handle, vaultKey).catch(() => {
       // The account exists even if identity setup is delayed. Retry on demand.
     })
-  }, [clearPendingPasskey, clearSaveRetry, loadIdentity])
+    return recoveryKey
+  }, [clearSaveRetry, loadIdentity])
 
   const unlock = useCallback(
     async (userHandle: string, password: string) => {
       setError(null)
-      clearPendingPasskey()
       const { kdf } = (await kdfFn({ data: { handle: userHandle } })) as { kdf: KdfConfig }
       const masterKey = await deriveMasterKey(password, kdf)
 
@@ -987,76 +1033,14 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         const result = await loginFn({
           data: { handle: userHandle, authHash: authProof(authKey) },
         })
-
-        if ('passkeyRequired' in result && result.passkeyRequired) {
-          const pending: PendingPasskey = {
-            challengeId: result.challengeId,
-            options: result.options as PublicKeyCredentialRequestOptionsJSON,
-            recoveryChallengeId: result.recoveryChallengeId,
-            handle: result.handle,
-          }
-          pendingSecretsRef.current = { masterKey, kdf, handle: result.handle }
-          pendingPasskeyRef.current = pending
-          setPendingPasskey(pending)
-          return
-        }
-
         await finishUnlock(masterKey, kdf, result.handle)
       } catch (caught) {
         masterKey.fill(0)
         throw caught
       }
     },
-    [clearPendingPasskey, finishUnlock],
+    [finishUnlock],
   )
-
-  const completePasskeyUnlock = useCallback(async () => {
-    const pending = pendingPasskeyRef.current
-    const secrets = pendingSecretsRef.current
-    if (!pending || !secrets) throw new Error('PASSKEY_CHALLENGE_EXPIRED')
-
-    try {
-      const response = await startAuthentication({ optionsJSON: pending.options })
-      const result = await finishPasskeyLoginFn({
-        data: { challengeId: pending.challengeId, response },
-      })
-      await finishUnlock(secrets.masterKey, secrets.kdf, result.handle)
-      pendingSecretsRef.current = null
-      pendingPasskeyRef.current = null
-      setPendingPasskey(null)
-    } catch (caught) {
-      clearPendingPasskey()
-      throw caught
-    }
-  }, [clearPendingPasskey, finishUnlock])
-
-  const completeRecoveryUnlock = useCallback(
-    async (code: string) => {
-      const pending = pendingPasskeyRef.current
-      const secrets = pendingSecretsRef.current
-      if (!pending?.recoveryChallengeId || !secrets) {
-        throw new Error('RECOVERY_UNAVAILABLE')
-      }
-
-      try {
-        const result = await finishPasskeyRecoveryFn({
-          data: { challengeId: pending.recoveryChallengeId, code },
-        })
-        await finishUnlock(secrets.masterKey, secrets.kdf, result.handle)
-        pendingSecretsRef.current = null
-        pendingPasskeyRef.current = null
-        setPendingPasskey(null)
-      } catch (caught) {
-        clearPendingPasskey()
-        throw caught
-      }
-    },
-    [clearPendingPasskey, finishUnlock],
-  )
-
-  const cancelPasskeyUnlock = useCallback(() => {
-    clearPendingPasskey()
-  }, [clearPendingPasskey])
 
   const signOut = useCallback(async () => {
     lock()
@@ -1065,7 +1049,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     setHandle(null)
   }, [lock])
 
-  const changeMasterPassword = useCallback(async (current: string, next: string) => {
+  const changeMasterPassword = useCallback(async (current: string, next: string): Promise<string> => {
     const secrets = secretsRef.current
     const kdf = kdfRef.current
     if (!secrets || !kdf || !dataRef.current) throw new Error('Vault is locked')
@@ -1096,12 +1080,15 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     const nextMaster = await deriveMasterKey(next, nextKdf)
     const nextAuth = deriveAuthKey(nextMaster)
     const nextVaultKey = deriveVaultKey(nextMaster)
+    const nextRecoveryKey = generateVaultRecoveryKey()
     try {
       const sealed = sealVault(payload, nextVaultKey, nextKdf)
       const sealedIdentity = await sealIdentityPrivateKey(identity, nextVaultKey, handle)
+      const sealedRecovery = sealVaultKeyForRecovery(nextVaultKey, nextRecoveryKey, handle)
       const result = await rotateFn({
         data: {
           currentAuthHash,
+          baseVersion: versionRef.current,
           kdf: nextKdf,
           authHash: authProof(nextAuth),
           ciphertext: sealed.ciphertext,
@@ -1111,16 +1098,20 @@ export function VaultProvider({ children }: { children: ReactNode }) {
             ciphertext: sealedIdentity.ciphertext,
             nonce: sealedIdentity.nonce,
           },
+          recovery: sealedRecovery,
         },
       })
 
       wipe(secretsRef.current)
       secretsRef.current = { masterKey: nextMaster, vaultKey: nextVaultKey }
       kdfRef.current = nextKdf
-      writeTabSession(secretsRef.current, nextKdf, handle)
+      writeTabSession(secretsRef.current, nextKdf, handle, nextRecoveryKey)
       versionRef.current = result.version
       setSync('saved')
       setLastSyncedAt(result.updatedAt)
+      newlyIssuedRecoveryKeyRef.current = nextRecoveryKey
+      setNewlyIssuedRecoveryKey(nextRecoveryKey)
+      return nextRecoveryKey
     } catch (caught) {
       nextMaster.fill(0)
       nextVaultKey.fill(0)
@@ -1129,6 +1120,154 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       nextAuth.fill(0)
     }
   }, [ensureIdentity, handle])
+
+  const rotateVaultRecoveryKey = useCallback(async (currentPassword: string): Promise<string> => {
+    const secrets = secretsRef.current
+    const kdf = kdfRef.current
+    const currentHandle = handleRef.current
+    if (!secrets || !kdf || !currentHandle) throw new Error('Vault is locked')
+
+    const checkMaster = await deriveMasterKey(currentPassword, kdf)
+    const checkAuth = deriveAuthKey(checkMaster)
+    let currentAuthHash: string
+    try {
+      currentAuthHash = authProof(checkAuth)
+    } finally {
+      checkMaster.fill(0)
+      checkAuth.fill(0)
+    }
+
+    const recoveryKey = generateVaultRecoveryKey()
+    const sealed = sealVaultKeyForRecovery(secrets.vaultKey, recoveryKey, currentHandle)
+    await saveVaultRecoveryFn({
+      data: {
+        currentAuthHash,
+        ...sealed,
+      },
+    })
+    newlyIssuedRecoveryKeyRef.current = recoveryKey
+    setNewlyIssuedRecoveryKey(recoveryKey)
+    return recoveryKey
+  }, [])
+
+  const recoverMasterPassword = useCallback(
+    async (userHandle: string, recoveryKeyInput: string, nextPassword: string): Promise<string> => {
+      setError(null)
+      const normalizedHandle = userHandle.trim().toLowerCase()
+      const recoveryAuthHash = vaultRecoveryAuthProof(recoveryKeyInput)
+      const bundle = await beginVaultRecoveryFn({
+        data: {
+          handle: normalizedHandle,
+          recoveryAuthHash,
+        },
+      })
+
+      const oldVaultKey = openVaultKeyFromRecovery(
+        bundle.recovery,
+        recoveryKeyInput,
+        bundle.handle,
+      )
+      let decrypted: VaultData
+      let openedIdentity: Identity | null = null
+      try {
+        decrypted = openVaultWithFallback(
+          {
+            version: VAULT_FORMAT_VERSION,
+            kdf: bundle.kdf,
+            ciphertext: bundle.vault.ciphertext,
+            nonce: bundle.vault.nonce,
+            updatedAt: new Date(bundle.vault.updatedAt).toISOString(),
+          },
+          oldVaultKey,
+        )
+        if (bundle.identity) {
+          openedIdentity = await openIdentity(bundle.identity, oldVaultKey, bundle.handle)
+        }
+      } finally {
+        oldVaultKey.fill(0)
+      }
+
+      const nextKdf = newKdfConfig()
+      const nextMaster = await deriveMasterKey(nextPassword, nextKdf)
+      const nextAuth = deriveAuthKey(nextMaster)
+      const nextVaultKey = deriveVaultKey(nextMaster)
+      const nextRecoveryKey = generateVaultRecoveryKey()
+
+      try {
+        const sealedVault = sealVault(decrypted, nextVaultKey, nextKdf)
+        const sealedIdentity = openedIdentity
+          ? await sealIdentityPrivateKey(openedIdentity, nextVaultKey, bundle.handle)
+          : undefined
+        const sealedRecovery = sealVaultKeyForRecovery(
+          nextVaultKey,
+          nextRecoveryKey,
+          bundle.handle,
+        )
+        const result = await finishVaultRecoveryFn({
+          data: {
+            handle: bundle.handle,
+            recoveryAuthHash,
+            baseVersion: bundle.vault.version,
+            kdf: nextKdf,
+            authHash: authProof(nextAuth),
+            ciphertext: sealedVault.ciphertext,
+            nonce: sealedVault.nonce,
+            identity:
+              openedIdentity && sealedIdentity
+                ? {
+                    publicKey: openedIdentity.publicKey,
+                    ciphertext: sealedIdentity.ciphertext,
+                    nonce: sealedIdentity.nonce,
+                  }
+                : undefined,
+            recovery: sealedRecovery,
+          },
+        })
+
+        newlyIssuedRecoveryKeyRef.current = nextRecoveryKey
+        setNewlyIssuedRecoveryKey(nextRecoveryKey)
+
+        identityGenerationRef.current += 1
+        identityRef.current = openedIdentity
+        identityLoadRef.current = null
+        wipe(secretsRef.current)
+        secretsRef.current = { masterKey: nextMaster, vaultKey: nextVaultKey }
+        kdfRef.current = nextKdf
+        dataRef.current = decrypted
+        pendingRef.current = null
+        conflictRef.current = null
+        clearSaveRetry()
+        retryAttemptRef.current = 0
+        versionRef.current = result.version
+        setData(decrypted)
+        setConflict(null)
+        handleRef.current = result.handle
+        setHandle(result.handle)
+        setStatus('unlocked')
+        setSync('saved')
+        setLastSyncedAt(result.updatedAt)
+        writeTabSession(
+          { masterKey: nextMaster, vaultKey: nextVaultKey },
+          nextKdf,
+          result.handle,
+          nextRecoveryKey,
+        )
+        if (!openedIdentity) {
+          void loadIdentity(result.handle, nextVaultKey).catch(() => {
+            // Sharing is optional for unlocking. The next share action retries.
+          })
+        }
+        return nextRecoveryKey
+      } catch (caught) {
+        nextMaster.fill(0)
+        nextVaultKey.fill(0)
+        throw caught
+      } finally {
+        nextAuth.fill(0)
+      }
+    },
+    [clearSaveRetry, loadIdentity],
+  )
 
   const exportBackup = useCallback((): EncryptedVault | null => {
     const secrets = secretsRef.current
@@ -1142,7 +1281,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     const payload = dataRef.current
     if (!payload) return null
     const escape = (value: string | undefined) => `"${(value ?? '').replace(/"/g, '""')}"`
-    const header = 'type,title,username,password,url,totp,notes,tags'
+    const header = 'type,title,username,password,url,notes,tags'
     const rows = payload.entries.map((entry: Entry) =>
       [
         entry.type,
@@ -1150,7 +1289,6 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         entry.username,
         entry.password,
         entry.url,
-        entry.totp,
         entry.notes,
         entry.tags.join(' '),
       ]
@@ -1281,16 +1419,20 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     sync,
     error,
     conflict,
-    pendingPasskey,
+    newlyIssuedRecoveryKey,
+    dismissNewlyIssuedRecoveryKey: () => {
+      newlyIssuedRecoveryKeyRef.current = null
+      clearStoredPendingRecoveryKey()
+      setNewlyIssuedRecoveryKey(null)
+    },
     resolveConflict,
     lastSyncedAt,
     autoLockMinutes,
     setAutoLockMinutes,
     register,
     unlock,
-    completePasskeyUnlock,
-    completeRecoveryUnlock,
-    cancelPasskeyUnlock,
+    recoverMasterPassword,
+    rotateVaultRecoveryKey,
     lock,
     signOut,
     mutate,

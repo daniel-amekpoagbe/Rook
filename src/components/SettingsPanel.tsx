@@ -1,19 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import {
-  browserSupportsWebAuthn,
-  startRegistration,
-  type PublicKeyCredentialCreationOptionsJSON,
-} from '@simplewebauthn/browser'
 import { IMPORT_SOURCE_LABELS, parseImportText, type ImportResult } from '~/lib/import'
-import type { PasskeySummary } from '~/lib/passkeys'
 import { scorePassword } from '~/lib/strength'
 import { friendlyError, useVault } from '~/lib/vault-context'
-import {
-  beginPasskeyRegistrationFn,
-  finishPasskeyRegistrationFn,
-  listPasskeysFn,
-  removePasskeyFn,
-} from '~/server/api'
+import { getVaultRecoveryStatusFn } from '~/server/api'
 import { Icon, Sheet, StrengthMeter, cx, useCopyToClipboard } from './ui'
 
 function download(filename: string, content: string, type = 'application/json') {
@@ -50,6 +39,9 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
     autoLockMinutes,
     setAutoLockMinutes,
     changeMasterPassword,
+    rotateVaultRecoveryKey,
+    newlyIssuedRecoveryKey,
+    dismissNewlyIssuedRecoveryKey,
     exportBackup,
     exportCsv,
     importBackup,
@@ -68,13 +60,11 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
   const [importBusy, setImportBusy] = useState(false)
   const [pendingPlainImport, setPendingPlainImport] = useState<{ fileName: string; result: ImportResult } | null>(null)
   const [plainImportBusy, setPlainImportBusy] = useState(false)
-  const [passkeys, setPasskeys] = useState<PasskeySummary[]>([])
-  const [passkeysLoading, setPasskeysLoading] = useState(false)
-  const [passkeyBusy, setPasskeyBusy] = useState(false)
-  const [passkeyError, setPasskeyError] = useState<string | null>(null)
-  const [recoveryCode, setRecoveryCode] = useState<string | null>(null)
-  const [removePasskeyId, setRemovePasskeyId] = useState<string | null>(null)
-  const [webauthnSupported, setWebauthnSupported] = useState(false)
+  const [vaultRecoveryConfigured, setVaultRecoveryConfigured] = useState(false)
+  const [vaultRecoveryUpdatedAt, setVaultRecoveryUpdatedAt] = useState<number | null>(null)
+  const [vaultRecoveryPassword, setVaultRecoveryPassword] = useState('')
+  const [vaultRecoveryPromptOpen, setVaultRecoveryPromptOpen] = useState(false)
+  const [vaultRecoveryBusy, setVaultRecoveryBusy] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const plainFileInput = useRef<HTMLInputElement>(null)
   const { copied, copy } = useCopyToClipboard()
@@ -82,68 +72,22 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
   const strength = scorePassword(next)
 
   useEffect(() => {
-    setWebauthnSupported(browserSupportsWebAuthn())
     if (!open) return
 
     let cancelled = false
-    setPasskeysLoading(true)
-    setPasskeyError(null)
-    listPasskeysFn()
+    getVaultRecoveryStatusFn()
       .then((result) => {
         if (cancelled) return
-        setPasskeys(result.passkeys)
+        setVaultRecoveryConfigured(result.configured)
+        setVaultRecoveryUpdatedAt(result.updatedAt)
       })
-      .catch((caught) => {
-        if (!cancelled) setPasskeyError(friendlyError(caught))
-      })
-      .finally(() => {
-        if (!cancelled) setPasskeysLoading(false)
+      .catch(() => {
+        // Status is informational; generating a new recovery key still works.
       })
     return () => {
       cancelled = true
     }
   }, [open])
-
-  async function addPasskey() {
-    setPasskeyError(null)
-    setRecoveryCode(null)
-    setPasskeyBusy(true)
-    try {
-      const { challengeId, options } = await beginPasskeyRegistrationFn()
-      const response = await startRegistration({
-        optionsJSON: options as PublicKeyCredentialCreationOptionsJSON,
-      })
-      const result = await finishPasskeyRegistrationFn({ data: { challengeId, response } })
-      setPasskeys((prev) => [result.passkey, ...prev])
-      if (result.recoveryCode) setRecoveryCode(result.recoveryCode)
-      setMessage({ tone: 'ok', text: 'Passkey added.' })
-    } catch (caught) {
-      setPasskeyError(friendlyError(caught))
-    } finally {
-      setPasskeyBusy(false)
-    }
-  }
-
-  async function removePasskey() {
-    if (!removePasskeyId) return
-    setPasskeyBusy(true)
-    setPasskeyError(null)
-    try {
-      const result = await removePasskeyFn({ data: { id: removePasskeyId } })
-      setPasskeys((prev) => prev.filter((passkey) => passkey.id !== removePasskeyId))
-      setRemovePasskeyId(null)
-      if (result.remaining === 0) {
-        setRecoveryCode(null)
-        setMessage({ tone: 'ok', text: 'Passkeys are off.' })
-      } else {
-        setMessage({ tone: 'ok', text: 'Passkey removed.' })
-      }
-    } catch (caught) {
-      setPasskeyError(friendlyError(caught))
-    } finally {
-      setPasskeyBusy(false)
-    }
-  }
 
   async function rotate() {
     setMessage(null)
@@ -174,12 +118,57 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
       setCurrent('')
       setNext('')
       setConfirm('')
-      setMessage({ tone: 'ok', text: 'Master password changed. The vault was re-encrypted with a new key.' })
+      setVaultRecoveryConfigured(true)
+      setVaultRecoveryUpdatedAt(Date.now())
+      setMessage({
+        tone: 'ok',
+        text: 'Master password changed. The vault was re-encrypted with a new key, and other devices were signed out.',
+      })
     } catch (caught) {
       setMessage({ tone: 'error', text: friendlyError(caught) })
     } finally {
       setBusy(false)
     }
+  }
+
+  async function generateNewVaultRecoveryKey() {
+    setMessage(null)
+    if (!vaultRecoveryPassword) {
+      setMessage({ tone: 'error', text: 'Enter your current master password to issue a recovery key.' })
+      return
+    }
+    setVaultRecoveryBusy(true)
+    try {
+      await rotateVaultRecoveryKey(vaultRecoveryPassword)
+      setVaultRecoveryPassword('')
+      setVaultRecoveryPromptOpen(false)
+      setVaultRecoveryConfigured(true)
+      setVaultRecoveryUpdatedAt(Date.now())
+      setMessage({ tone: 'ok', text: 'Recovery key generated. Save it offline; any previous recovery key is now invalid.' })
+    } catch (caught) {
+      setMessage({ tone: 'error', text: friendlyError(caught) })
+    } finally {
+      setVaultRecoveryBusy(false)
+    }
+  }
+
+  function downloadVaultRecoveryKit(key: string) {
+    const lines = [
+      'Rook Vault Recovery Kit',
+      '=======================',
+      '',
+      `Account: ${handle ?? 'vault'}`,
+      `Created: ${new Date().toISOString()}`,
+      '',
+      'Recovery key (resets a forgotten master password):',
+      key,
+      '',
+      'Keep this file offline. Anyone with this recovery key and access to your',
+      'Rook server can unlock your vault and reset your master password.',
+      'Rotating your master password or generating a new recovery key replaces this key.',
+      '',
+    ]
+    download(`rook-${handle ?? 'vault'}-recovery-key.txt`, lines.join('\n'), 'text/plain')
   }
 
   function backupEncrypted() {
@@ -275,8 +264,8 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
     setPendingCsv(false)
     setPendingImport(null)
     setPendingPlainImport(null)
-    setPasskeyError(null)
-    setRemovePasskeyId(null)
+    setVaultRecoveryPassword('')
+    setVaultRecoveryPromptOpen(false)
     setMessage(null)
     onClose()
   }
@@ -327,130 +316,6 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
             </button>
           ))}
         </div>
-      </Section>
-
-      <Section title="Passkeys">
-        {recoveryCode && (
-          <div className="mb-3 rounded-lg border border-warn/30 bg-warn/5 px-3 py-3">
-            <div className="flex items-start gap-2">
-              <Icon name="alert" size={15} className="mt-0.5 shrink-0 text-warn" />
-              <div className="min-w-0 flex-1">
-                <p className="text-[12px] font-medium text-ink">Save this recovery code</p>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-muted">Shown once. Store it offline.</p>
-                <div className="mt-2 flex gap-2">
-                  <input
-                    readOnly
-                    value={recoveryCode}
-                    aria-label="Recovery code"
-                    className="field h-8 min-w-0 flex-1 font-mono text-[11px] tracking-[0.04em]"
-                    onFocus={(event) => event.currentTarget.select()}
-                  />
-                  <button
-                    type="button"
-                    className="btn-secondary h-8 shrink-0 px-2.5 text-[12px]"
-                    onClick={() => void copy(recoveryCode, 'recovery')}
-                  >
-                    <Icon name={copied === 'recovery' ? 'check' : 'copy'} size={13} />
-                    {copied === 'recovery' ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="mt-2 text-[11px] text-muted hover:text-ink"
-                  onClick={() => setRecoveryCode(null)}
-                >
-                  I saved it
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {passkeysLoading ? (
-          <p className="text-[11.5px] text-muted">Loading passkeys…</p>
-        ) : passkeys.length > 0 ? (
-          <div className="space-y-2">
-            {passkeys.map((passkey) => (
-              <div
-                key={passkey.id}
-                className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-3 py-2.5"
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-muted">
-                    <Icon name="fingerprint" size={15} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="truncate text-[12.5px] font-medium text-ink">{passkey.name}</div>
-                    <div className="text-[10.5px] text-faint">
-                      {new Date(passkey.createdAt).toLocaleDateString(undefined, {
-                        month: 'short',
-                        day: 'numeric',
-                        year: 'numeric',
-                      })}
-                      {' · '}
-                      {passkey.backedUp ? 'Synced' : 'This device'}
-                    </div>
-                  </div>
-                </div>
-                {removePasskeyId === passkey.id ? (
-                  <div className="flex shrink-0 gap-1.5">
-                    <button
-                      type="button"
-                      className="btn-secondary h-8 px-2 text-[11.5px]"
-                      onClick={() => setRemovePasskeyId(null)}
-                      disabled={passkeyBusy}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-danger-solid h-8 px-2 text-[11.5px]"
-                      onClick={() => void removePasskey()}
-                      disabled={passkeyBusy}
-                    >
-                      {passkeyBusy ? 'Removing…' : 'Remove'}
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="icon-btn shrink-0"
-                    aria-label={`Remove ${passkey.name}`}
-                    onClick={() => setRemovePasskeyId(passkey.id)}
-                    disabled={passkeyBusy}
-                  >
-                    <Icon name="trash" size={14} />
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        ) : null}
-
-        {removePasskeyId && passkeys.length === 1 && (
-          <p className="mt-2 text-[11px] text-warn">Removing the last passkey also discards its recovery code.</p>
-        )}
-
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="btn-secondary h-8 px-2.5 text-[12px]"
-            onClick={() => void addPasskey()}
-            disabled={passkeyBusy || passkeysLoading || !webauthnSupported}
-          >
-            <Icon name="fingerprint" size={13} />
-            {passkeyBusy ? 'Waiting for passkey…' : 'Add passkey'}
-          </button>
-          {!webauthnSupported && (
-            <span className="text-[11px] text-faint">This browser does not support passkeys.</span>
-          )}
-        </div>
-
-        {passkeyError && (
-          <p role="alert" className="mt-2 text-[11px] leading-relaxed text-danger">
-            {passkeyError}
-          </p>
-        )}
       </Section>
 
       <Section title="Master password">
@@ -508,6 +373,133 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
             {busy ? 'Re-keying…' : 'Change password'}
           </button>
         </div>
+      </Section>
+
+      <Section
+        title="Recovery key"
+        description="Reset a forgotten master password without losing your vault. The server stores only an encrypted wrapper of your vault key."
+      >
+        {newlyIssuedRecoveryKey && (
+          <div className="mb-3 rounded-lg border border-warn/30 bg-warn/5 px-3 py-3">
+            <div className="flex items-start gap-2">
+              <Icon name="key" size={15} className="mt-0.5 shrink-0 text-warn" />
+              <div className="min-w-0 flex-1">
+                <p className="text-[12px] font-medium text-ink">Save your vault recovery key</p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-muted">
+                  Shown once. Any previous recovery key is replaced.
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    readOnly
+                    value={newlyIssuedRecoveryKey}
+                    aria-label="Vault recovery key"
+                    className="field h-8 min-w-0 flex-1 font-mono text-[11px] tracking-[0.04em]"
+                    onFocus={(event) => event.currentTarget.select()}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary h-8 shrink-0 px-2.5 text-[12px]"
+                    onClick={() => void copy(newlyIssuedRecoveryKey, 'vault-recovery')}
+                  >
+                    <Icon name={copied === 'vault-recovery' ? 'check' : 'copy'} size={13} />
+                    {copied === 'vault-recovery' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    className="text-[11px] font-medium text-accent hover:underline"
+                    onClick={() => downloadVaultRecoveryKit(newlyIssuedRecoveryKey)}
+                  >
+                    Download recovery kit (.txt)
+                  </button>
+                  <button
+                    type="button"
+                    className="text-[11px] text-muted hover:text-ink"
+                    onClick={dismissNewlyIssuedRecoveryKey}
+                  >
+                    I saved it
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11.5px] text-muted">
+            {vaultRecoveryConfigured ? (
+              <span>
+                Active recovery key
+                {vaultRecoveryUpdatedAt
+                  ? ` · updated ${new Date(vaultRecoveryUpdatedAt).toLocaleDateString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                      year: 'numeric',
+                    })}`
+                  : ''}
+              </span>
+            ) : (
+              <span>No recovery key set for this vault yet.</span>
+            )}
+          </div>
+          {!vaultRecoveryPromptOpen && (
+            <button
+              type="button"
+              className="btn-secondary h-8 px-2.5 text-[12px]"
+              onClick={() => {
+                setMessage(null)
+                setVaultRecoveryPromptOpen(true)
+              }}
+            >
+              <Icon name="key" size={13} />
+              {vaultRecoveryConfigured ? 'Rotate recovery key' : 'Generate recovery key'}
+            </button>
+          )}
+        </div>
+
+        {vaultRecoveryPromptOpen && (
+          <div className="mt-3 rounded-lg border border-line bg-surface-2 px-3 py-2.5">
+            <label htmlFor="recovery-current-password" className="label">
+              Confirm current master password
+            </label>
+            <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
+              <input
+                id="recovery-current-password"
+                className="field h-8 flex-1"
+                type="password"
+                placeholder="Your current master password"
+                value={vaultRecoveryPassword}
+                onChange={(event) => setVaultRecoveryPassword(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void generateNewVaultRecoveryKey()
+                }}
+                autoComplete="current-password"
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className="btn-secondary h-8 px-2.5 text-[12px]"
+                  onClick={() => {
+                    setVaultRecoveryPromptOpen(false)
+                    setVaultRecoveryPassword('')
+                  }}
+                  disabled={vaultRecoveryBusy}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary h-8 px-2.5 text-[12px]"
+                  onClick={() => void generateNewVaultRecoveryKey()}
+                  disabled={vaultRecoveryBusy}
+                >
+                  {vaultRecoveryBusy ? 'Generating…' : 'Issue key'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </Section>
 
       <Section title="Backup" description="Save an encrypted copy, export a CSV, or restore a Rook backup.">

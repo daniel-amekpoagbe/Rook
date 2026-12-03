@@ -1,11 +1,11 @@
 # Browser end-to-end tests
 
 These flows run against a real Rook server with a disposable SQLite database.
-They cover registration and unlock, import, history/trash, the authenticator
-view, recipient-bound sharing, mobile sharing, conflict recovery, a WebAuthn
-passkey flow, and the product polish checks (theme-aware lock screen, list
-grouping and filters, modal focus/inert behavior, audit actions, and bulk trash
-actions).
+They cover registration and unlock, master-password recovery, session
+revocation on password rotation, import, history/trash, recipient-bound
+sharing, mobile sharing, conflict recovery, and the product polish checks
+(theme-aware lock screen, list grouping and filters, modal focus/inert
+behavior, audit actions, and bulk trash actions).
 
 ## Run the whole suite
 
@@ -28,13 +28,34 @@ npm run test:e2e:only
 `user_identities` for ciphertext-only storage, the recipient envelope, and
 expiry cleanup.
 
-## Authenticator flow
+## Vault flow
 
-The main vault flow adds a TOTP secret to a login, checks that a live code is
-rendered in the detail view, opens the Authenticator dialog, and verifies the
-same account appears there. It also checks that the plaintext secret never
-appears in the page DOM or in any captured request body, before and after a
-lock/unlock cycle.
+`vault.e2e.mjs` creates a vault, adds a login, checks copy controls and the
+security audit, reloads, locks, rejects a wrong password, unlocks again, and
+exercises the password generator and theme toggle.
+
+## Recovery flow
+
+`recovery.e2e.mjs` registers a vault, saves the issued recovery key, stores a
+login, locks the vault, and resets the master password with the recovery key.
+It confirms the item survives, that the recovery key is replaced, that the old
+master password no longer unlocks, and that the old recovery key is rejected
+after rotation. It also checks that no plaintext recovery key appears in any
+request body.
+
+## Login lockout flow
+
+`login-lockout.e2e.mjs` spends the shared login budget from a third browser and
+confirms an already-unlocked session can still save through its separate
+re-authentication budget. Before the split, an attacker who knew the handle
+could block the owner's saves with eight fake login attempts.
+
+## Session revocation flow
+
+`session-revocation.e2e.mjs` opens the same account in two browser contexts,
+changes the master password in the first, and confirms the first tab keeps a
+fresh session while the second is signed out. It also verifies the old password
+is rejected and the new one unlocks.
 
 ## Sharing flow
 
@@ -56,24 +77,6 @@ opens a link at a 390 px viewport.
 light/dark theme, favorites are grouped, tag filtering and sorting work, modals
 trap focus and inert the background, audit findings can be ignored/restored and
 open the generator, and trash supports multi-select restore and empty-trash.
-
-## Passkey flow and origins
-
-WebAuthn RP IDs must be domain names. The suite normally runs on
-`127.0.0.1:3100`, but the passkey flow is launched with `localhost` instead;
-`e2e/run.mjs` rewrites a loopback `E2E_BASE_URL` to `localhost` for that flow
-only. `localhost` is also a secure context, so passkeys work over plain HTTP
-during development. In production, passkeys require HTTPS.
-
-The passkey flow attaches Chromium's virtual authenticator through CDP. It
-registers a passkey, verifies that the master password alone no longer unlocks,
-unlocks with the passkey, unlocks with the recovery code, then removes the last
-passkey and confirms password-only unlock works again. No real authenticator or
-browser extension is involved.
-
-A passkey is bound to its origin. A credential registered at
-`http://localhost:3100` will not work at `http://127.0.0.1:3100`. Use the same
-address each time.
 
 ## Local browser selection
 

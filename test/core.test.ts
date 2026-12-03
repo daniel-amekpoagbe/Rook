@@ -12,26 +12,21 @@ import {
 } from '../src/lib/crypto'
 import {
   emptyVault,
-  entrySchema,
   headerAad,
   matchesQuery,
   newEntry,
   openVault,
+  openVaultForUnlock,
   openVaultWithFallback,
+  parseVaultData,
   restoreVersion,
   sealVault,
   sortEntries,
   upsertEntry,
+  VAULT_DATA_VERSION,
 } from '../src/lib/vault'
 import { DEFAULT_GENERATOR_OPTIONS, generatePassword, generatorEntropyBits } from '../src/lib/generator'
 import { scorePassword } from '../src/lib/strength'
-import {
-  base32Decode,
-  generateTotp,
-  isValidTotpSecret,
-  normalizeTotpSecret,
-  parseTotp,
-} from '../src/lib/totp'
 import { brandForEntry, brandForUrl } from '../src/components/BrandIcon'
 
 // Cheap KDF for tests; production params are exercised once below.
@@ -74,22 +69,19 @@ test('vault seals and opens, and rejects tampering', async () => {
   const vaultKey = deriveVaultKey(master)
 
   const data = emptyVault()
-  const totpSecret = 'JBSWY3DPEHPK3PXP'
   data.entries.push(
     newEntry('login', {
       title: 'GitHub',
       username: 'daniel',
       password: 'abc123',
-      totp: totpSecret,
     }),
   )
 
   const sealed = sealVault(data, vaultKey, { ...kdf, t: 1, m: 8192 })
-  assert.equal(JSON.stringify(sealed).includes(totpSecret), false, 'TOTP secret is not in the sealed envelope')
   const opened = openVault(sealed, vaultKey)
   assert.equal(opened.entries.length, 1)
   assert.equal(opened.entries[0]?.title, 'GitHub')
-  assert.equal(opened.entries[0]?.totp, totpSecret)
+  assert.equal(opened.entries[0]?.username, 'daniel')
 
   // Header downgrade must break the AEAD tag because the header is the AAD.
   const downgraded = { ...sealed, kdf: { ...sealed.kdf, m: 16384 } }
@@ -136,6 +128,85 @@ test('legacy keynest.vault backups still open after the Rook rename', () => {
   assert.equal(fallbackOpened.entries[0]?.title, 'Legacy note')
 })
 
+test('a version 6 vault drops TOTP and 2FA fields and asks for a rewrite', () => {
+  const kdf = { ...newKdfConfig(), t: 1, m: 8192 }
+  const key = new Uint8Array(32).fill(6)
+  const v6 = {
+    version: 6,
+    entries: [
+      {
+        id: 'legacy-login',
+        type: 'login',
+        title: 'Legacy login',
+        username: 'daniel',
+        password: 'secret',
+        totp: 'JBSWY3DPEHPK3PXP',
+        twoFactor: 'on',
+        tags: [],
+        favorite: false,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    trash: [],
+    history: {},
+    tombstones: [],
+  }
+
+  const parsed = parseVaultData(v6)
+  assert.equal(parsed.version, VAULT_DATA_VERSION)
+  assert.equal('totp' in parsed.entries[0]!, false)
+  assert.equal('twoFactor' in parsed.entries[0]!, false)
+
+  const sealed = {
+    format: 'rook.vault' as const,
+    version: 1 as const,
+    kdf,
+    updatedAt: new Date().toISOString(),
+    ...encrypt(key, JSON.stringify(v6), headerAad(kdf)),
+  }
+  const opened = openVaultForUnlock(sealed, key)
+  assert.equal(opened.needsRewrite, true)
+  assert.equal(opened.data.version, VAULT_DATA_VERSION)
+  assert.equal('totp' in opened.data.entries[0]!, false)
+
+  const current = {
+    ...v6,
+    version: VAULT_DATA_VERSION,
+  }
+  const currentSealed = {
+    ...sealed,
+    ...encrypt(key, JSON.stringify(current), headerAad(kdf)),
+  }
+  assert.equal(openVaultForUnlock(currentSealed, key).needsRewrite, false)
+})
+
+test('a version 7 vault drops the audit-ignore flag', () => {
+  const v7 = {
+    version: 7,
+    entries: [
+      {
+        id: 'legacy-login',
+        type: 'login',
+        title: 'Legacy login',
+        password: 'secret',
+        tags: [],
+        favorite: false,
+        auditIgnored: true,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    trash: [],
+    history: {},
+    tombstones: [],
+  }
+
+  const parsed = parseVaultData(v7)
+  assert.equal(parsed.version, VAULT_DATA_VERSION)
+  assert.equal('auditIgnored' in parsed.entries[0]!, false)
+})
+
 test('generated passwords respect the selected alphabet', () => {
   const options = { ...DEFAULT_GENERATOR_OPTIONS, length: 40, symbols: false, avoidAmbiguous: true }
   const value = generatePassword(options)
@@ -167,64 +238,6 @@ test('strength scoring treats public identifiers and word chains as weak', () =>
 
   const fiveWords = scorePassword('correct-horse-battery-staple-umbrella')
   assert.ok(fiveWords.bits > chain.bits, 'each extra word should add entropy')
-})
-
-test('base32 and TOTP match RFC 6238 test vectors', async () => {
-  // "Hello!" followed by the raw bytes DE AD BE EF
-  const expected = new Uint8Array([72, 101, 108, 108, 111, 33, 0xde, 0xad, 0xbe, 0xef])
-  assert.deepEqual(base32Decode('JBSWY3DPEHPK3PXP'), expected)
-
-  // RFC 6238 SHA-1 seed "12345678901234567890"
-  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
-  assert.ok(isValidTotpSecret(secret))
-  assert.equal(normalizeTotpSecret('jbsw y3dp ehpk 3pxp'), 'JBSWY3DPEHPK3PXP')
-
-  const at59 = await generateTotp(secret, 59_000)
-  assert.equal(at59.code, '287082')
-  assert.equal('secret' in at59, false)
-  const at1111 = await generateTotp(secret, 1111111109000)
-  assert.equal(at1111.code, '081804')
-
-  const beforeBoundary = await generateTotp(secret, 29_999)
-  const atBoundary = await generateTotp(secret, 30_000)
-  assert.notEqual(beforeBoundary.code, atBoundary.code)
-  assert.equal(beforeBoundary.remaining, 1)
-  assert.equal(atBoundary.remaining, 30)
-
-  const raw = parseTotp('jbsw y3dp ehpk 3pxp')
-  assert.equal(raw?.secret, 'JBSWY3DPEHPK3PXP')
-  assert.equal(raw?.algorithm, 'SHA-1')
-  assert.equal(raw?.digits, 6)
-  assert.equal(raw?.period, 30)
-
-  // RFC 6238 SHA-256 seed "12345678901234567890123456789012".
-  const sha256 = parseTotp(
-    'otpauth://totp/GitHub:octocat?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&issuer=GitHub&algorithm=SHA256&digits=8&period=30',
-  )
-  assert.equal(sha256?.issuer, 'GitHub')
-  assert.equal(sha256?.account, 'octocat')
-  assert.equal(sha256?.algorithm, 'SHA-256')
-  assert.equal(sha256?.digits, 8)
-  const sha256At59 = await generateTotp(sha256!, 59_000)
-  assert.equal(sha256At59.code, '46119246')
-
-  // RFC 6238 SHA-512 seed "1234567890" repeated to 64 bytes.
-  const sha512 = await generateTotp(
-    {
-      secret:
-        'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA',
-      algorithm: 'SHA-512',
-      digits: 8,
-      period: 30,
-    },
-    59_000,
-  )
-  assert.equal(sha512.code, '90693936')
-
-  assert.equal(parseTotp('not-base32!'), null)
-  assert.equal(parseTotp('otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP'), null)
-  assert.equal(parseTotp('otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&digits=7'), null)
-  assert.equal(parseTotp('otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&algorithm=MD5'), null)
 })
 
 test('entry search, sorting and validation', () => {
@@ -271,7 +284,7 @@ test('entry search, sorting and validation', () => {
   assert.equal(sortEntries([older, newer], 'created')[0]?.title, 'A newer item')
 })
 
-test('password age, 2FA state, and audit ignore survive edits', () => {
+test('password age survives edits', () => {
   const original = newEntry('login', { title: 'Mail', password: 'first-password' })
   assert.ok(original.passwordUpdatedAt, 'a new password gets an age timestamp')
 
@@ -279,7 +292,6 @@ test('password age, 2FA state, and audit ignore survive edits', () => {
     ...original,
     passwordUpdatedAt: '2020-01-01T00:00:00.000Z',
     updatedAt: '2024-01-01T00:00:00.000Z',
-    twoFactor: 'off' as const,
   }
   let data = upsertEntry(emptyVault(), stamped)
 
@@ -305,21 +317,9 @@ test('password age, 2FA state, and audit ignore survive edits', () => {
     'changing the password stamps it',
   )
 
-  const ignored = upsertEntry(changed, {
-    ...changed.entries[0]!,
-    auditIgnored: true,
-    updatedAt: '2026-02-01T00:00:00.000Z',
-  })
-  assert.equal(ignored.entries[0]?.auditIgnored, true)
-  assert.equal(
-    ignored.entries[0]?.passwordUpdatedAt,
-    '2026-01-01T00:00:00.000Z',
-    'audit ignore is not a password change',
-  )
-
-  const withoutStamp = { ...ignored.entries[0]! }
+  const withoutStamp = { ...changed.entries[0]! }
   delete withoutStamp.passwordUpdatedAt
-  const preserved = upsertEntry(ignored, {
+  const preserved = upsertEntry(changed, {
     ...withoutStamp,
     title: 'Personal mail again',
     updatedAt: '2026-03-01T00:00:00.000Z',
@@ -329,10 +329,6 @@ test('password age, 2FA state, and audit ignore survive edits', () => {
     '2026-01-01T00:00:00.000Z',
     'an edit that omits the timestamp keeps the existing password age',
   )
-
-  const parsed = entrySchema.parse({ ...ignored.entries[0], twoFactor: 'unavailable' })
-  assert.equal(parsed.twoFactor, 'unavailable')
-  assert.throws(() => entrySchema.parse({ ...ignored.entries[0], twoFactor: 'maybe' }))
 })
 
 test('restoring history keeps the password age unless the password itself changes', () => {

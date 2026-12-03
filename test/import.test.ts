@@ -20,7 +20,7 @@ test('imports a Chrome CSV, including quoted commas and newlines', () => {
   assert.equal(result.entries[0]?.notes, 'line one\nline two')
 })
 
-test('imports a 1Password CSV with TOTP, tags, and favorite state', () => {
+test('imports a 1Password CSV and ignores its TOTP column', () => {
   const csv = [
     'Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes',
     'GitHub,https://github.com,octocat,secret,otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP&issuer=GitHub,true,false,"work,dev",Dev account',
@@ -31,24 +31,10 @@ test('imports a 1Password CSV with TOTP, tags, and favorite state', () => {
   assert.equal(result.entries.length, 1)
   const entry = result.entries[0]
   assert.equal(entry?.type, 'login')
-  assert.equal(entry?.totp, 'JBSWY3DPEHPK3PXP')
+  assert.equal(Object.prototype.hasOwnProperty.call(entry, 'totp'), false)
   assert.deepEqual(entry?.tags, ['work', 'dev'])
   assert.equal(entry?.favorite, true)
   assert.equal(entry?.notes, 'Dev account')
-})
-
-test('import preserves non-default authenticator URI settings', () => {
-  const csv = [
-    'Title,Url,Username,Password,OTPAuth',
-    'GitHub,https://github.com,octocat,secret,otpauth://totp/GitHub:octocat?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&issuer=GitHub&algorithm=SHA256&digits=8',
-  ].join('\n')
-
-  const result = parseImportText(csv)
-  const entry = result.entries[0]
-  assert.equal(
-    entry?.totp,
-    'otpauth://totp/octocat?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&algorithm=SHA-256&digits=8',
-  )
 })
 
 test('imports Bitwarden JSON logins, notes, cards, and identities', () => {
@@ -102,6 +88,7 @@ test('imports Bitwarden JSON logins, notes, cards, and identities', () => {
 
   const login = result.entries[0]
   assert.equal(login?.type, 'login')
+  assert.equal(Object.prototype.hasOwnProperty.call(login, 'totp'), false)
   assert.deepEqual(login?.tags, ['Work'])
   assert.equal(login?.favorite, true)
   assert.match(login?.notes ?? '', /Other URLs:\nhttps:\/\/gist\.github\.com/)
@@ -133,14 +120,14 @@ test('imports a Bitwarden CSV', () => {
   const entry = result.entries[0]
   assert.equal(entry?.title, 'GitHub')
   assert.deepEqual(entry?.tags, ['Work'])
-  assert.equal(entry?.totp, 'JBSWY3DPEHPK3PXP')
+  assert.equal(Object.prototype.hasOwnProperty.call(entry, 'totp'), false)
 })
 
 test('imports a Rook CSV, including notes and space-separated tags', () => {
   const csv = [
-    'type,title,username,password,url,totp,notes,tags',
-    'login,GitHub,octocat,secret,https://github.com,,,work dev',
-    'note,Recovery,,,,,codes,',
+    'type,title,username,password,url,notes,tags',
+    'login,GitHub,octocat,secret,https://github.com,,work dev',
+    'note,Recovery,,,,codes,',
   ].join('\n')
 
   const result = parseImportText(csv)
@@ -149,6 +136,18 @@ test('imports a Rook CSV, including notes and space-separated tags', () => {
   assert.deepEqual(result.entries[0]?.tags, ['work', 'dev'])
   assert.equal(result.entries[1]?.type, 'note')
   assert.equal(result.entries[1]?.notes, 'codes')
+})
+
+test('imports an older Rook CSV and discards its TOTP column', () => {
+  const csv = [
+    'type,title,username,password,url,totp,notes,tags',
+    'login,GitHub,octocat,secret,https://github.com,JBSWY3DPEHPK3PXP,,work',
+  ].join('\n')
+
+  const result = parseImportText(csv)
+  assert.equal(result.source, 'rook')
+  assert.equal(result.entries.length, 1)
+  assert.equal(Object.prototype.hasOwnProperty.call(result.entries[0], 'totp'), false)
 })
 
 test('rejects encrypted Rook backups and encrypted Bitwarden exports clearly', () => {

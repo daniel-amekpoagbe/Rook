@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react'
 import { scorePassword } from '~/lib/strength'
 import { daysSince } from './ui'
 import { hostOf, type Entry } from '~/lib/vault'
-import { parseTotp } from '~/lib/totp'
 import { Icon, Sheet, cx } from './ui'
 import { TYPE_META } from './EntryEditor'
 
@@ -32,47 +31,31 @@ interface Flag {
   severity: 'high' | 'medium' | 'low'
 }
 
-function hasValidTotp(entry: Entry): boolean {
-  return Boolean(entry.totp && parseTotp(entry.totp))
-}
-
-/** A login is protected when the user says 2FA is on, says the site has none, or stores a valid secret. */
-function needs2fa(entry: Entry): boolean {
-  if (entry.type !== 'login' || !entry.password) return false
-  if (entry.twoFactor === 'on' || entry.twoFactor === 'unavailable') return false
-  return !hasValidTotp(entry)
-}
-
 export function AuditModal({
   open,
   onClose,
   entries,
   onOpenEntry,
   onGeneratePassword,
-  onSetIgnored,
 }: {
   open: boolean
   onClose: () => void
   entries: Entry[]
   onOpenEntry: (entry: Entry) => void
   onGeneratePassword: (entry: Entry) => void
-  onSetIgnored: (entry: Entry, ignored: boolean) => void
 }) {
   const [breaches, setBreaches] = useState<Map<string, number> | null>(null)
   const [checking, setChecking] = useState(false)
   const [breachError, setBreachError] = useState<string | null>(null)
 
-  const auditable = useMemo(() => entries.filter((entry) => !entry.auditIgnored), [entries])
-  const ignored = useMemo(() => entries.filter((entry) => entry.auditIgnored), [entries])
-
   const flags = useMemo<Flag[]>(() => {
     const passwordCounts = new Map<string, number>()
-    for (const entry of auditable) {
+    for (const entry of entries) {
       if (entry.password) passwordCounts.set(entry.password, (passwordCounts.get(entry.password) ?? 0) + 1)
     }
 
     const result: Flag[] = []
-    for (const entry of auditable) {
+    for (const entry of entries) {
       const reasons: string[] = []
       let severity: Flag['severity'] = 'low'
 
@@ -101,33 +84,28 @@ export function AuditModal({
         if (severity === 'low') severity = 'medium'
       }
 
-      if (needs2fa(entry)) {
-        reasons.push('No one-time password set up')
-      }
-
       if (reasons.length) result.push({ entry, reasons, severity })
     }
 
     const order = { high: 0, medium: 1, low: 2 }
     return result.sort((a, b) => order[a.severity] - order[b.severity])
-  }, [auditable, breaches])
+  }, [entries, breaches])
 
   const counts = useMemo(() => {
-    const withPassword = auditable.filter((entry) => Boolean(entry.password))
+    const withPassword = entries.filter((entry) => Boolean(entry.password))
     return {
       total: entries.length,
       weak: withPassword.filter((entry) => scorePassword(entry.password!).score <= 1).length,
       reused: flags.filter((flag) => flag.reasons.some((reason) => reason.startsWith('Reused'))).length,
       breached: breaches ? flags.filter((flag) => flag.reasons.includes('Found in a known breach')).length : null,
-      without2fa: auditable.filter(needs2fa).length,
     }
-  }, [entries.length, auditable, flags, breaches])
+  }, [entries, flags, breaches])
 
   async function runBreachCheck() {
     setChecking(true)
     setBreachError(null)
     try {
-      const unique = [...new Set(auditable.map((entry) => entry.password).filter(Boolean))] as string[]
+      const unique = [...new Set(entries.map((entry) => entry.password).filter(Boolean))] as string[]
       const found = new Map<string, number>()
       const batch: string[][] = []
       for (let i = 0; i < unique.length; i += 5) batch.push(unique.slice(i, i + 5))
@@ -155,7 +133,6 @@ export function AuditModal({
     { label: 'Items', value: counts.total, tone: undefined },
     { label: 'Weak', value: counts.weak, tone: counts.weak > 0 ? 'warn' : undefined },
     { label: 'Reused', value: counts.reused, tone: counts.reused > 0 ? 'warn' : undefined },
-    { label: 'No 2FA', value: counts.without2fa, tone: counts.without2fa > 0 ? 'warn' : undefined },
   ] as const
 
   return (
@@ -163,7 +140,7 @@ export function AuditModal({
       open={open}
       onClose={onClose}
       title="Security audit"
-      description="Weak, reused, old, and unprotected credentials."
+      description="Weak, reused, and old credentials."
     >
       <div className="grid grid-cols-2 gap-2">
         {stats.map((stat) => (
@@ -265,47 +242,12 @@ export function AuditModal({
                     <Icon name="generator" size={13} />
                     New password
                   </button>
-                  <button
-                    type="button"
-                    className="btn-quiet h-7 px-2 text-[11.5px]"
-                    onClick={() => onSetIgnored(entry, true)}
-                  >
-                    Ignore
-                  </button>
                 </div>
               </div>
             ))}
           </div>
         )}
 
-        {ignored.length > 0 && (
-          <details className="group mt-4 rounded-lg border border-line bg-surface-2 px-3 py-2.5">
-            <summary className="flex cursor-pointer list-none items-center justify-between text-[12px] font-medium text-muted marker:hidden hover:text-ink">
-              <span>Ignored items ({ignored.length})</span>
-              <Icon name="chevronDown" size={14} className="transition-transform group-open:rotate-180" />
-            </summary>
-            <div className="mt-2 space-y-1.5">
-              {ignored.map((entry) => (
-                <div key={entry.id} className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="min-w-0 flex-1 truncate text-left text-[12px] text-ink hover:text-accent"
-                    onClick={() => onOpenEntry(entry)}
-                  >
-                    {entry.title}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-quiet h-7 px-2 text-[11.5px]"
-                    onClick={() => onSetIgnored(entry, false)}
-                  >
-                    Restore
-                  </button>
-                </div>
-              ))}
-            </div>
-          </details>
-        )}
       </div>
     </Sheet>
   )

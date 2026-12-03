@@ -32,19 +32,6 @@ export async function findUserById(id: string): Promise<UserRow | undefined> {
   return sql.get<UserRow>('SELECT * FROM users WHERE id = ?', [id])
 }
 
-export async function createUser(user: UserRow): Promise<void> {
-  const sql = await database()
-  await sql.run(
-    'INSERT INTO users (id, handle, kdf, auth_hash, created_at) VALUES (?, ?, ?, ?, ?)',
-    [user.id, user.handle, user.kdf, user.auth_hash, user.created_at],
-  )
-}
-
-export async function updateUserAuth(id: string, kdf: string, authHash: string): Promise<void> {
-  const sql = await database()
-  await sql.run('UPDATE users SET kdf = ?, auth_hash = ? WHERE id = ?', [kdf, authHash, id])
-}
-
 export interface VaultRow {
   user_id: string
   ciphertext: string
@@ -58,24 +45,29 @@ export async function getVault(userId: string): Promise<VaultRow | undefined> {
   return sql.get<VaultRow>('SELECT * FROM vaults WHERE user_id = ?', [userId])
 }
 
-export async function upsertVault(row: VaultRow): Promise<void> {
+/**
+ * Compare-and-swap the vault row. A stale writer updates zero rows instead of
+ * overwriting a newer save, so two devices cannot silently lose an edit.
+ */
+export async function updateVaultIfVersion(
+  row: VaultRow,
+  expectedVersion: number,
+): Promise<boolean> {
   const sql = await database()
-  await sql.run(
-    `INSERT INTO vaults (user_id, ciphertext, nonce, version, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET
-       ciphertext = excluded.ciphertext,
-       nonce = excluded.nonce,
-       version = excluded.version,
-       updated_at = excluded.updated_at`,
-    [row.user_id, row.ciphertext, row.nonce, row.version, row.updated_at],
+  const result = await sql.run(
+    `UPDATE vaults
+     SET ciphertext = ?, nonce = ?, version = ?, updated_at = ?
+     WHERE user_id = ? AND version = ?`,
+    [row.ciphertext, row.nonce, row.version, row.updated_at, row.user_id, expectedVersion],
   )
+  return result.changes === 1
 }
 
 /** Registration creates the account and its first vault atomically. */
 export async function createUserWithVault(
   user: UserRow,
   vault: VaultRow,
+  recovery?: VaultRecoveryRow,
 ): Promise<void> {
   const sql = await database()
   await sql.transaction(async (tx) => {
@@ -88,6 +80,20 @@ export async function createUserWithVault(
        VALUES (?, ?, ?, ?, ?)`,
       [vault.user_id, vault.ciphertext, vault.nonce, vault.version, vault.updated_at],
     )
+    if (recovery) {
+      await tx.run(
+        `INSERT INTO vault_recovery (user_id, auth_hash, ciphertext, nonce, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          recovery.user_id,
+          recovery.auth_hash,
+          recovery.ciphertext,
+          recovery.nonce,
+          recovery.created_at,
+          recovery.updated_at,
+        ],
+      )
+    }
   })
 }
 
@@ -130,12 +136,16 @@ export interface RotateUserKeysInput {
   kdf: string
   authHash: string
   vault: VaultRow
+  /** The vault version the client re-encrypted from. */
+  expectedVersion: number
   identity?: {
     publicKey: string
     ciphertext: string
     nonce: string
     updatedAt: number
   }
+  recovery?: VaultRecoveryRow
+  clearSessions?: boolean
 }
 
 /**
@@ -151,22 +161,20 @@ export async function rotateUserKeys(input: RotateUserKeysInput): Promise<void> 
       input.authHash,
       input.userId,
     ])
-    await tx.run(
-      `INSERT INTO vaults (user_id, ciphertext, nonce, version, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET
-         ciphertext = excluded.ciphertext,
-         nonce = excluded.nonce,
-         version = excluded.version,
-         updated_at = excluded.updated_at`,
+    const vaultUpdate = await tx.run(
+      `UPDATE vaults
+       SET ciphertext = ?, nonce = ?, version = ?, updated_at = ?
+       WHERE user_id = ? AND version = ?`,
       [
-        input.vault.user_id,
         input.vault.ciphertext,
         input.vault.nonce,
         input.vault.version,
         input.vault.updated_at,
+        input.vault.user_id,
+        input.expectedVersion,
       ],
     )
+    if (vaultUpdate.changes !== 1) throw new Error('CONFLICT')
 
     if (input.identity) {
       const result = await tx.run(
@@ -182,6 +190,30 @@ export async function rotateUserKeys(input: RotateUserKeysInput): Promise<void> 
         ],
       )
       if (result.changes !== 1) throw new Error('IDENTITY_CHANGED')
+    }
+
+    if (input.recovery) {
+      await tx.run(
+        `INSERT INTO vault_recovery (user_id, auth_hash, ciphertext, nonce, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           auth_hash = excluded.auth_hash,
+           ciphertext = excluded.ciphertext,
+           nonce = excluded.nonce,
+           updated_at = excluded.updated_at`,
+        [
+          input.recovery.user_id,
+          input.recovery.auth_hash,
+          input.recovery.ciphertext,
+          input.recovery.nonce,
+          input.recovery.created_at,
+          input.recovery.updated_at,
+        ],
+      )
+    }
+
+    if (input.clearSessions) {
+      await tx.run('DELETE FROM sessions WHERE user_id = ?', [input.userId])
     }
   })
 }
@@ -603,177 +635,30 @@ export async function deleteExpiredRecipientShares(now: number): Promise<void> {
   await sql.run('DELETE FROM recipient_shares WHERE expires_at <= ?', [now])
 }
 
-export interface PasskeyRow {
-  id: string
+export interface VaultRecoveryRow {
   user_id: string
-  credential_id: string
-  public_key: string
-  counter: number
-  transports: string
-  device_type: string
-  backed_up: number
-  aaguid: string
-  name: string
+  auth_hash: string
+  ciphertext: string
+  nonce: string
   created_at: number
-  last_used_at: number | null
+  updated_at: number
 }
 
-export async function listPasskeys(userId: string): Promise<PasskeyRow[]> {
+export async function getVaultRecovery(userId: string): Promise<VaultRecoveryRow | undefined> {
   const sql = await database()
-  return sql.all<PasskeyRow>(
-    'SELECT * FROM passkeys WHERE user_id = ? ORDER BY created_at DESC',
-    [userId],
-  )
+  return sql.get<VaultRecoveryRow>('SELECT * FROM vault_recovery WHERE user_id = ?', [userId])
 }
 
-export async function countPasskeys(userId: string): Promise<number> {
-  const sql = await database()
-  const row = await sql.get<{ count: number | string }>(
-    'SELECT COUNT(*) AS count FROM passkeys WHERE user_id = ?',
-    [userId],
-  )
-  return Number(row?.count ?? 0)
-}
-
-export async function getPasskeyByCredentialId(
-  credentialId: string,
-): Promise<PasskeyRow | undefined> {
-  const sql = await database()
-  return sql.get<PasskeyRow>('SELECT * FROM passkeys WHERE credential_id = ?', [credentialId])
-}
-
-export async function createPasskey(row: PasskeyRow): Promise<void> {
+export async function upsertVaultRecovery(row: VaultRecoveryRow): Promise<void> {
   const sql = await database()
   await sql.run(
-    `INSERT INTO passkeys
-      (id, user_id, credential_id, public_key, counter, transports, device_type, backed_up, aaguid, name, created_at, last_used_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      row.id,
-      row.user_id,
-      row.credential_id,
-      row.public_key,
-      row.counter,
-      row.transports,
-      row.device_type,
-      row.backed_up,
-      row.aaguid,
-      row.name,
-      row.created_at,
-      row.last_used_at,
-    ],
+    `INSERT INTO vault_recovery (user_id, auth_hash, ciphertext, nonce, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       auth_hash = excluded.auth_hash,
+       ciphertext = excluded.ciphertext,
+       nonce = excluded.nonce,
+       updated_at = excluded.updated_at`,
+    [row.user_id, row.auth_hash, row.ciphertext, row.nonce, row.created_at, row.updated_at],
   )
-}
-
-export async function updatePasskeyAfterUse(
-  id: string,
-  counter: number,
-  lastUsedAt: number,
-  deviceType: string,
-  backedUp: boolean,
-): Promise<void> {
-  const sql = await database()
-  await sql.run(
-    `UPDATE passkeys
-     SET counter = ?, last_used_at = ?, device_type = ?, backed_up = ?
-     WHERE id = ?`,
-    [counter, lastUsedAt, deviceType, backedUp ? 1 : 0, id],
-  )
-}
-
-export async function deletePasskeyForUser(id: string, userId: string): Promise<boolean> {
-  const sql = await database()
-  const result = await sql.run('DELETE FROM passkeys WHERE id = ? AND user_id = ?', [
-    id,
-    userId,
-  ])
-  return result.changes > 0
-}
-
-export interface WebAuthnChallengeRow {
-  id: string
-  user_id: string
-  kind: string
-  challenge: string
-  expires_at: number
-}
-
-export async function createWebAuthnChallenge(row: WebAuthnChallengeRow): Promise<void> {
-  const sql = await database()
-  await sql.run(
-    'INSERT INTO webauthn_challenges (id, user_id, kind, challenge, expires_at) VALUES (?, ?, ?, ?, ?)',
-    [row.id, row.user_id, row.kind, row.challenge, row.expires_at],
-  )
-}
-
-/**
- * Single-use challenge: delete and return it in one statement. A plain
- * SELECT-then-DELETE transaction is not enough on PostgreSQL because two
- * concurrent readers can both see the row before either delete commits.
- */
-export async function takeWebAuthnChallenge(
-  id: string,
-  kind: string,
-): Promise<WebAuthnChallengeRow | undefined> {
-  const sql = await database()
-  const row = await sql.get<WebAuthnChallengeRow>(
-    'DELETE FROM webauthn_challenges WHERE id = ? AND kind = ? RETURNING *',
-    [id, kind],
-  )
-  if (!row || row.expires_at <= Date.now()) return undefined
-  return row
-}
-
-export async function deleteWebAuthnChallengesForUser(
-  userId: string,
-  kind?: string,
-): Promise<void> {
-  const sql = await database()
-  if (kind) {
-    await sql.run('DELETE FROM webauthn_challenges WHERE user_id = ? AND kind = ?', [
-      userId,
-      kind,
-    ])
-    return
-  }
-  await sql.run('DELETE FROM webauthn_challenges WHERE user_id = ?', [userId])
-}
-
-export async function deleteExpiredWebAuthnChallenges(now: number): Promise<void> {
-  const sql = await database()
-  await sql.run('DELETE FROM webauthn_challenges WHERE expires_at <= ?', [now])
-}
-
-export interface PasskeyRecoveryRow {
-  user_id: string
-  code_hash: string
-  created_at: number
-}
-
-export async function getPasskeyRecovery(
-  userId: string,
-): Promise<PasskeyRecoveryRow | undefined> {
-  const sql = await database()
-  return sql.get<PasskeyRecoveryRow>('SELECT * FROM passkey_recovery WHERE user_id = ?', [
-    userId,
-  ])
-}
-
-export async function upsertPasskeyRecovery(
-  userId: string,
-  codeHash: string,
-  now: number,
-): Promise<void> {
-  const sql = await database()
-  await sql.run(
-    `INSERT INTO passkey_recovery (user_id, code_hash, created_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at`,
-    [userId, codeHash, now],
-  )
-}
-
-export async function deletePasskeyRecovery(userId: string): Promise<void> {
-  const sql = await database()
-  await sql.run('DELETE FROM passkey_recovery WHERE user_id = ?', [userId])
 }

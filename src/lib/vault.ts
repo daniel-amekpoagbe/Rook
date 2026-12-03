@@ -5,7 +5,7 @@ export const VAULT_FORMAT = 'rook.vault'
 /** Pre-rename backups remain readable; new saves use `rook.vault`. */
 export const LEGACY_VAULT_FORMAT = 'keynest.vault'
 export const VAULT_FORMAT_VERSION = 1
-export const VAULT_DATA_VERSION = 6
+export const VAULT_DATA_VERSION = 8
 export const MAX_ENTRIES = 10000
 export const MAX_HISTORY_VERSIONS = 20
 export const MAX_TRASH_ITEMS = 1000
@@ -27,7 +27,6 @@ export const entrySchema = z.object({
   password: z.string().max(2000).optional(),
   url: z.string().max(2000).optional(),
   notes: z.string().max(20000).optional(),
-  totp: z.string().max(200).optional(),
   card: z
     .object({
       number: z.string().max(40).optional(),
@@ -52,13 +51,6 @@ export const entrySchema = z.object({
    * note does not make an old password look fresh in the security audit.
    */
   passwordUpdatedAt: z.string().optional(),
-  /**
-   * User-declared 2FA state. `unavailable` means the site does not offer 2FA,
-   * so the audit must not flag it for a missing authenticator secret.
-   */
-  twoFactor: z.enum(['on', 'off', 'unavailable']).optional(),
-  /** User choice to suppress this item's audit findings. */
-  auditIgnored: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   /** Set only while an item is in the trash. */
@@ -98,8 +90,41 @@ export const v4VaultDataSchema = z.object({
 })
 
 /**
+ * Version 6 stored TOTP secrets and a user-declared 2FA state. Both features
+ * are gone, so the fields are discarded and the vault is rewritten as version 8.
+ */
+const v6EntrySchema = entrySchema.extend({
+  totp: z.string().max(200).optional(),
+  twoFactor: z.enum(['on', 'off', 'unavailable']).optional(),
+})
+
+/**
+ * Version 7 added a per-item audit-ignore flag. The flag is gone, so it is
+ * discarded and the vault is rewritten as version 8.
+ */
+const v7EntrySchema = entrySchema.extend({
+  auditIgnored: z.boolean().optional(),
+})
+
+export const v7VaultDataSchema = z.object({
+  version: z.literal(7),
+  entries: z.array(v7EntrySchema).max(MAX_ENTRIES),
+  trash: z.array(v7EntrySchema).max(MAX_TRASH_ITEMS).default([]),
+  history: z.record(z.string(), z.array(v7EntrySchema).max(MAX_HISTORY_VERSIONS)).default({}),
+  tombstones: z.array(tombstoneSchema).max(MAX_TOMBSTONES).default([]),
+})
+
+export const v6VaultDataSchema = z.object({
+  version: z.literal(6),
+  entries: z.array(v6EntrySchema).max(MAX_ENTRIES),
+  trash: z.array(v6EntrySchema).max(MAX_TRASH_ITEMS).default([]),
+  history: z.record(z.string(), z.array(v6EntrySchema).max(MAX_HISTORY_VERSIONS)).default({}),
+  tombstones: z.array(tombstoneSchema).max(MAX_TOMBSTONES).default([]),
+})
+
+/**
  * Version 5 added encrypted attachment metadata. The attachment feature is
- * gone, so the metadata is discarded and the vault is rewritten as version 6.
+ * gone, so the metadata is discarded and the vault is rewritten as version 8.
  */
 export const v5VaultDataSchema = z.object({
   version: z.literal(5),
@@ -151,12 +176,41 @@ export function emptyVault(): VaultData {
 
 /**
  * Older vaults are migrated on read: v2 gains history and trash, v3/v4 gain
- * permanent-delete tombstones, and v5 drops legacy attachment metadata. The
- * next save writes the current version.
+ * permanent-delete tombstones, v5 drops legacy attachment metadata, v6 drops
+ * TOTP secrets and the declared 2FA state, and v7 drops the audit-ignore flag.
+ * The next save writes the current version.
  */
 export function parseVaultData(value: unknown): VaultData {
   const current = vaultDataSchema.safeParse(value)
   if (current.success) return current.data
+
+  const v7 = v7VaultDataSchema.safeParse(value)
+  if (v7.success) {
+    const strip = (entry: z.infer<typeof v7EntrySchema>): Entry => entrySchema.parse(entry)
+    return {
+      version: VAULT_DATA_VERSION,
+      entries: v7.data.entries.map(strip),
+      trash: v7.data.trash.map(strip),
+      history: Object.fromEntries(
+        Object.entries(v7.data.history).map(([id, versions]) => [id, versions.map(strip)]),
+      ),
+      tombstones: v7.data.tombstones,
+    }
+  }
+
+  const v6 = v6VaultDataSchema.safeParse(value)
+  if (v6.success) {
+    const strip = (entry: z.infer<typeof v6EntrySchema>): Entry => entrySchema.parse(entry)
+    return {
+      version: VAULT_DATA_VERSION,
+      entries: v6.data.entries.map(strip),
+      trash: v6.data.trash.map(strip),
+      history: Object.fromEntries(
+        Object.entries(v6.data.history).map(([id, versions]) => [id, versions.map(strip)]),
+      ),
+      tombstones: v6.data.tombstones,
+    }
+  }
 
   const v5 = v5VaultDataSchema.safeParse(value)
   if (v5.success) {
@@ -218,13 +272,32 @@ export function sealVault(data: VaultData, vaultKey: Uint8Array, kdf: KdfConfig)
   }
 }
 
+export interface OpenedVault {
+  data: VaultData
+  /** True when the stored plaintext predates the current data version. */
+  needsRewrite: boolean
+}
+
 /** Throws if the key is wrong or the blob/header was tampered with. */
-export function openVault(blob: EncryptedVault, vaultKey: Uint8Array): VaultData {
+export function openVaultForUnlock(
+  blob: EncryptedVault,
+  vaultKey: Uint8Array,
+): OpenedVault {
   if (!isSupportedVaultFormat(blob.format) || blob.version !== VAULT_FORMAT_VERSION) {
     throw new Error('Unsupported vault format')
   }
   const plaintext = decrypt(vaultKey, blob, headerAad(blob.kdf, blob.format))
-  return parseVaultData(JSON.parse(plaintext))
+  const raw: unknown = JSON.parse(plaintext)
+  const storedVersion =
+    raw && typeof raw === 'object' ? (raw as { version?: unknown }).version : undefined
+  return {
+    data: parseVaultData(raw),
+    needsRewrite: storedVersion !== VAULT_DATA_VERSION,
+  }
+}
+
+export function openVault(blob: EncryptedVault, vaultKey: Uint8Array): VaultData {
+  return openVaultForUnlock(blob, vaultKey).data
 }
 
 /**
@@ -232,19 +305,26 @@ export function openVault(blob: EncryptedVault, vaultKey: Uint8Array): VaultData
  * vault can still be opened by trying the current label and then the legacy one.
  * The next save rewraps it with the current label.
  */
-export function openVaultWithFallback(
+export function openVaultWithFallbackForUnlock(
   blob: Omit<EncryptedVault, 'format'>,
   vaultKey: Uint8Array,
-): VaultData {
+): OpenedVault {
   let firstError: unknown
   for (const format of [VAULT_FORMAT, LEGACY_VAULT_FORMAT] as const) {
     try {
-      return openVault({ ...blob, format }, vaultKey)
+      return openVaultForUnlock({ ...blob, format }, vaultKey)
     } catch (error) {
       firstError ??= error
     }
   }
   throw firstError
+}
+
+export function openVaultWithFallback(
+  blob: Omit<EncryptedVault, 'format'>,
+  vaultKey: Uint8Array,
+): VaultData {
+  return openVaultWithFallbackForUnlock(blob, vaultKey).data
 }
 
 export function newEntry(
@@ -262,12 +342,9 @@ export function newEntry(
     password: fields.password,
     url: fields.url,
     notes: fields.notes,
-    totp: fields.totp,
     card: fields.card,
     identity: fields.identity,
     passwordUpdatedAt: fields.passwordUpdatedAt ?? (fields.password ? now : undefined),
-    twoFactor: fields.twoFactor,
-    auditIgnored: fields.auditIgnored,
     tags: [],
     favorite: false,
     createdAt: now,
@@ -330,11 +407,9 @@ function entryContentKey(entry: Entry): string {
     password: entry.password ?? '',
     url: entry.url ?? '',
     notes: entry.notes ?? '',
-    totp: entry.totp ?? '',
     card: entry.card ?? null,
     identity: entry.identity ?? null,
     tags: entry.tags,
-    twoFactor: entry.twoFactor ?? '',
   })
 }
 

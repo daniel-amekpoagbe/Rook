@@ -11,9 +11,10 @@ function randomInt(maxExclusive: number): number {
   return value % maxExclusive
 }
 
-export function pick<T>(items: readonly T[]): T {
-  return items[randomInt(items.length)]!
-}
+const LOWERCASE = 'abcdefghijklmnopqrstuvwxyz'
+const UPPERCASE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+const DIGITS = '0123456789'
+const SYMBOLS = '!@#$%^&*()-_=+[]{};:,.?/~'
 
 export interface GeneratorOptions {
   length: number
@@ -38,10 +39,10 @@ const AMBIGUOUS = new Set(['O', '0', 'o', 'l', '1', 'I', 'i', '|', '`', "'"])
 
 function charsetFor(options: GeneratorOptions): string {
   const sets: string[] = []
-  if (options.lowercase) sets.push('abcdefghijklmnopqrstuvwxyz')
-  if (options.uppercase) sets.push('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
-  if (options.digits) sets.push('0123456789')
-  if (options.symbols) sets.push('!@#$%^&*()-_=+[]{};:,.?/~')
+  if (options.lowercase) sets.push(LOWERCASE)
+  if (options.uppercase) sets.push(UPPERCASE)
+  if (options.digits) sets.push(DIGITS)
+  if (options.symbols) sets.push(SYMBOLS)
   let charset = sets.join('')
   if (options.avoidAmbiguous) {
     charset = [...charset].filter((c) => !AMBIGUOUS.has(c)).join('')
@@ -56,10 +57,10 @@ export function generatePassword(options: GeneratorOptions): string {
 
   const required: string[] = []
   const pools = [
-    options.lowercase && 'abcdefghijklmnopqrstuvwxyz',
-    options.uppercase && 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
-    options.digits && '0123456789',
-    options.symbols && '!@#$%^&*()-_=+[]{};:,.?/~',
+    options.lowercase && LOWERCASE,
+    options.uppercase && UPPERCASE,
+    options.digits && DIGITS,
+    options.symbols && SYMBOLS,
   ].filter(Boolean) as string[]
 
   for (const pool of pools) {

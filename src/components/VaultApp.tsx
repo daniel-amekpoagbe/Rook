@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useVault, type ConflictChoice } from '~/lib/vault-context'
-import { parseTotp } from '~/lib/totp'
 import {
   hostOf,
   matchesQuery,
@@ -17,12 +16,10 @@ import {
   type EntryType,
 } from '~/lib/vault'
 import { AuditModal } from './AuditPanel'
-import { AuthenticatorModal } from './AuthenticatorModal'
 import { EntryForm, GeneratorModal, TYPE_META, newDraft } from './EntryEditor'
 import { SentSharesDialog } from './SentSharesDialog'
 import { SettingsModal } from './SettingsPanel'
 import { ShareDialog } from './ShareDialog'
-import { TotpBlock } from './TotpCode'
 import { Icon, Modal, ThemeToggle, cx, timeAgo, useCopyToClipboard } from './ui'
 import { RookMark } from './RookMark'
 import { BrandIcon, brandCssVars, brandForEntry } from './BrandIcon'
@@ -33,6 +30,31 @@ function avatarHue(seed: string): number {
   let hash = 0
   for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) % 1000
   return AVATAR_HUES[hash % AVATAR_HUES.length]!
+}
+
+function downloadRecoveryKit(handle: string | null, key: string) {
+  const lines = [
+    'Rook Vault Recovery Kit',
+    '=======================',
+    '',
+    `Account: ${handle ?? 'vault'}`,
+    `Created: ${new Date().toISOString()}`,
+    '',
+    'Recovery key (resets a forgotten master password):',
+    key,
+    '',
+    'Keep this file offline. Anyone with this recovery key and access to your',
+    'Rook server can unlock your vault and reset your master password.',
+    'Rotating your master password or generating a new recovery key replaces this key.',
+    '',
+  ]
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `rook-${handle ?? 'vault'}-recovery-key.txt`
+  anchor.click()
+  URL.revokeObjectURL(url)
 }
 
 function EntryAvatar({ entry, size = 36 }: { entry: Entry; size?: number }) {
@@ -306,12 +328,6 @@ function EntryDetail({
               </div>
             )}
 
-            {entry.totp && (
-              <div className="mt-4 rounded-xl border border-line bg-surface px-4 py-3">
-                <TotpBlock secret={entry.totp} />
-              </div>
-            )}
-
             {entry.notes && (
               <div className="mt-6">
                 <h3 className="text-[11.5px] font-medium text-muted">Notes</h3>
@@ -408,7 +424,10 @@ export function VaultApp() {
     clearError,
     deleteEntryPermanently,
     retrySave,
+    newlyIssuedRecoveryKey,
+    dismissNewlyIssuedRecoveryKey,
   } = useVault()
+  const { copied, copy } = useCopyToClipboard()
   const [resolving, setResolving] = useState<ConflictChoice | null>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
@@ -419,7 +438,6 @@ export function VaultApp() {
   const [editGeneratorOpen, setEditGeneratorOpen] = useState(false)
   const [newMenuOpen, setNewMenuOpen] = useState(false)
   const [auditOpen, setAuditOpen] = useState(false)
-  const [authenticatorOpen, setAuthenticatorOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [generatorOpen, setGeneratorOpen] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Entry | null>(null)
@@ -431,21 +449,6 @@ export function VaultApp() {
   const [bulkBusy, setBulkBusy] = useState(false)
   const [railOpen, setRailOpen] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        searchRef.current?.focus()
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'l') {
-        event.preventDefault()
-        lock()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [lock])
 
   const entries = data?.entries ?? []
   const trash = data?.trash ?? []
@@ -525,14 +528,6 @@ export function VaultApp() {
     } as Record<string, number>
   }, [entries, trash])
 
-  const authenticatorCount = useMemo(
-    () =>
-      entries.filter(
-        (entry) => entry.type === 'login' && Boolean(entry.totp && parseTotp(entry.totp)),
-      ).length,
-    [entries],
-  )
-
   const selected = (filter === 'trash' ? trash : entries).find((entry) => entry.id === selectedId) ?? null
   const history = selected && filter !== 'trash' ? (data?.history[selected.id] ?? []) : []
   const activeFilter = FILTERS.find((item) => item.value === filter) ?? FILTERS[0]
@@ -605,10 +600,6 @@ export function VaultApp() {
     setSelectedId(entry.id)
     setEditGeneratorOpen(true)
     setEditing(entry)
-  }
-
-  function setAuditIgnored(entry: Entry, ignored: boolean) {
-    saveEntry({ ...entry, auditIgnored: ignored }, false)
   }
 
   const selectedTrash = trash.filter((entry) => trashSelection.has(entry.id))
@@ -805,23 +796,6 @@ export function VaultApp() {
               type="button"
               className="nav-item"
               onClick={() => {
-                setAuthenticatorOpen(true)
-                setRailOpen(false)
-              }}
-              aria-label={`Authenticator, ${authenticatorCount} ${authenticatorCount === 1 ? 'code' : 'codes'}`}
-            >
-              <Icon name="authenticator" size={16} className="text-faint" />
-              <span className="flex-1 text-left">Authenticator</span>
-              {authenticatorCount > 0 && (
-                <span className="font-mono text-[10.5px] text-faint tabular-nums">
-                  {authenticatorCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              className="nav-item"
-              onClick={() => {
                 setSentOpen(true)
                 setRailOpen(false)
               }}
@@ -878,7 +852,7 @@ export function VaultApp() {
               type="button"
               className="icon-btn"
               onClick={lock}
-              title="Lock vault (⌘L)"
+              title="Lock vault"
               aria-label="Lock vault"
             >
               <Icon name="lock" size={15} />
@@ -970,7 +944,7 @@ export function VaultApp() {
               placeholder={filter === 'trash' ? 'Search trash' : 'Search vault'}
               aria-label="Search vault"
             />
-            {query ? (
+            {query && (
               <button
                 type="button"
                 onClick={() => {
@@ -982,8 +956,6 @@ export function VaultApp() {
               >
                 <Icon name="close" size={13} />
               </button>
-            ) : (
-              <span className="kbd pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 sm:inline-flex">⌘K</span>
             )}
           </div>
 
@@ -1274,7 +1246,7 @@ export function VaultApp() {
               <p className="mx-auto mt-1.5 max-w-[42ch] text-[13px] leading-relaxed text-muted">
                 {entries.length === 0
                   ? 'Nothing is stored yet. Everything you add is encrypted in this tab before it is saved.'
-                  : 'Choose something from the list, or start a new item. Search stays one keystroke away.'}
+                  : 'Choose something from the list, or start a new item. Use the search field above.'}
               </p>
 
               <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -1292,12 +1264,6 @@ export function VaultApp() {
               </div>
 
               <div className="mt-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-[11.5px] text-faint">
-                <span>
-                  <span className="kbd">⌘K</span> search
-                </span>
-                <span>
-                  <span className="kbd">⌘L</span> lock
-                </span>
                 <button
                   type="button"
                   className="underline-offset-2 hover:text-ink hover:underline"
@@ -1320,18 +1286,7 @@ export function VaultApp() {
           openEntry(entry)
         }}
         onGeneratePassword={generateForEntry}
-        onSetIgnored={setAuditIgnored}
       />
-      {authenticatorOpen && (
-        <AuthenticatorModal
-          entries={entries}
-          onClose={() => setAuthenticatorOpen(false)}
-          onOpenEntry={(entry) => {
-            setAuthenticatorOpen(false)
-            openEntry(entry)
-          }}
-        />
-      )}
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <GeneratorModal open={generatorOpen} onClose={() => setGeneratorOpen(false)} />
       {shareTarget && (
@@ -1535,6 +1490,57 @@ export function VaultApp() {
           Keep mine overwrites the server version. Use server discards unsaved changes in this tab.
         </p>
       </Modal>
+
+      {newlyIssuedRecoveryKey && (
+        <div
+          role="alertdialog"
+          aria-label="Save your recovery key"
+          className="fixed inset-x-3 bottom-3 z-50 rounded-xl border border-warn/30 bg-surface p-4 shadow-float sm:left-auto sm:w-[380px]"
+        >
+          <div className="flex items-start gap-3">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-warn/20 bg-warn/10 text-warn">
+              <Icon name="key" size={17} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] font-semibold text-ink">Save your recovery key</p>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-muted">
+                Shown once. It resets a forgotten master password and replaces any previous key.
+              </p>
+              <input
+                readOnly
+                value={newlyIssuedRecoveryKey}
+                aria-label="New recovery key"
+                className="field mt-2 h-8 font-mono text-[11px] tracking-[0.04em]"
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <div className="mt-2 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  className="btn-secondary h-8 px-2.5 text-[12px]"
+                  onClick={() => void copy(newlyIssuedRecoveryKey, 'vault-recovery-banner')}
+                >
+                  <Icon name={copied === 'vault-recovery-banner' ? 'check' : 'copy'} size={13} />
+                  {copied === 'vault-recovery-banner' ? 'Copied' : 'Copy'}
+                </button>
+                <button
+                  type="button"
+                  className="text-[11px] font-medium text-accent hover:underline"
+                  onClick={() => downloadRecoveryKit(handle, newlyIssuedRecoveryKey)}
+                >
+                  Download kit (.txt)
+                </button>
+                <button
+                  type="button"
+                  className="text-[11px] text-muted hover:text-ink"
+                  onClick={dismissNewlyIssuedRecoveryKey}
+                >
+                  I saved it
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

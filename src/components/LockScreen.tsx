@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { friendlyError, useVault } from '~/lib/vault-context'
 import { scorePassword } from '~/lib/strength'
-import { Icon, Spinner, StrengthMeter, cx } from './ui'
+import { Icon, Spinner, StrengthMeter, cx, useCopyToClipboard } from './ui'
 import { RookMark } from './RookMark'
 
 function PasswordField({
@@ -75,34 +75,24 @@ export function LockScreen() {
   const {
     register,
     unlock,
+    recoverMasterPassword,
     error,
     clearError,
     handle: knownHandle,
-    pendingPasskey,
-    completePasskeyUnlock,
-    completeRecoveryUnlock,
-    cancelPasskeyUnlock,
+    newlyIssuedRecoveryKey,
   } = useVault()
-  const [mode, setMode] = useState<'unlock' | 'create'>('unlock')
+  const { copied, copy } = useCopyToClipboard()
+  const [mode, setMode] = useState<'unlock' | 'create' | 'recover'>('unlock')
   const [handle, setHandle] = useState(knownHandle ?? '')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
+  const [vaultRecoveryKey, setVaultRecoveryKey] = useState('')
   const [busy, setBusy] = useState(false)
-  const [passkeyBusy, setPasskeyBusy] = useState(false)
-  const [recoveryMode, setRecoveryMode] = useState(false)
-  const [recoveryCode, setRecoveryCode] = useState('')
   const [localError, setLocalError] = useState<string | null>(null)
 
   useEffect(() => {
     if (knownHandle) setHandle(knownHandle)
   }, [knownHandle])
-
-  useEffect(() => {
-    if (pendingPasskey) {
-      setRecoveryMode(false)
-      setRecoveryCode('')
-    }
-  }, [pendingPasskey?.challengeId])
 
   const strength = useMemo(() => scorePassword(password), [password])
 
@@ -121,7 +111,11 @@ export function LockScreen() {
       setLocalError('Usernames can use letters, numbers, dots, dashes, underscores or an email address.')
       return
     }
-    if (mode === 'create') {
+    if (mode === 'recover' && !vaultRecoveryKey.trim()) {
+      setLocalError('Enter your recovery key.')
+      return
+    }
+    if (mode === 'create' || mode === 'recover') {
       if (password.length < 10) {
         setLocalError('Master password must be at least 10 characters.')
         return
@@ -148,56 +142,16 @@ export function LockScreen() {
     setBusy(true)
     try {
       if (mode === 'create') await register(handle.trim(), password)
-      else await unlock(handle.trim(), password)
+      else if (mode === 'recover') {
+        await recoverMasterPassword(handle.trim(), vaultRecoveryKey, password)
+      } else {
+        await unlock(handle.trim(), password)
+      }
     } catch (caught) {
       setLocalError(friendlyError(caught))
     } finally {
       setBusy(false)
     }
-  }
-
-  async function verifyWithPasskey() {
-    if (passkeyBusy) return
-    setLocalError(null)
-    clearError()
-    setPasskeyBusy(true)
-    try {
-      await completePasskeyUnlock()
-    } catch (caught) {
-      setLocalError(friendlyError(caught))
-      setRecoveryMode(false)
-      setRecoveryCode('')
-    } finally {
-      setPasskeyBusy(false)
-    }
-  }
-
-  async function submitRecovery(event: FormEvent) {
-    event.preventDefault()
-    if (passkeyBusy) return
-    if (!recoveryCode.trim()) {
-      setLocalError('Enter your recovery code.')
-      return
-    }
-    setLocalError(null)
-    clearError()
-    setPasskeyBusy(true)
-    try {
-      await completeRecoveryUnlock(recoveryCode)
-    } catch (caught) {
-      setLocalError(friendlyError(caught))
-      setRecoveryMode(false)
-      setRecoveryCode('')
-    } finally {
-      setPasskeyBusy(false)
-    }
-  }
-
-  function cancelPasskey() {
-    cancelPasskeyUnlock()
-    setRecoveryMode(false)
-    setRecoveryCode('')
-    setLocalError(null)
   }
 
   const shownError = localError ?? error
@@ -213,27 +167,38 @@ export function LockScreen() {
           </div>
 
           <div className="mb-8">
-            <p className="text-[11px] font-medium tracking-[0.16em] text-accent uppercase">
-              {mode === 'create' ? 'New vault' : 'Welcome back'}
-            </p>
+            {mode !== 'recover' && (
+              <p className="text-[11px] font-medium tracking-[0.16em] text-accent uppercase">
+                {mode === 'create' ? 'New vault' : 'Welcome back'}
+              </p>
+            )}
             <h1 className="mt-3 text-[40px] leading-[1.05] font-semibold tracking-[-0.045em] text-ink sm:text-[46px]">
-              {mode === 'create' ? 'Create your vault' : 'Unlock Rook'}
-            </h1>
-            <p className="mt-3 max-w-[36ch] text-[14px] leading-relaxed text-muted">
               {mode === 'create'
-                ? 'One strong password. There is no recovery path.'
-                : pendingPasskey
-                  ? 'Your master password checked out. Confirm this sign-in with your passkey.'
+                ? 'Create your vault'
+                : mode === 'recover'
+                  ? 'Reset master password'
+                  : 'Unlock Rook'}
+            </h1>
+            <p
+              className={cx(
+                'mt-3 text-[14px] leading-relaxed text-muted',
+                mode === 'recover' ? 'max-w-none' : 'max-w-[36ch]',
+              )}
+            >
+              {mode === 'create'
+                ? 'One strong password, plus a zero-knowledge recovery key.'
+                : mode === 'recover'
+                  ? 'Use your recovery key to set a new master password.'
                   : 'Your key is derived here, then used to open the vault.'}
             </p>
           </div>
 
-          {!pendingPasskey && (
-            <div className="mb-8 flex gap-6" aria-label="Vault access">
+          <div className="mb-8 flex gap-6" aria-label="Vault access">
               {(
                 [
                   ['unlock', 'Unlock'],
                   ['create', 'Create vault'],
+                  ['recover', 'Recover'],
                 ] as const
               ).map(([value, label]) => (
                 <button
@@ -256,184 +221,158 @@ export function LockScreen() {
                 </button>
               ))}
             </div>
-          )}
+          <form onSubmit={submit} className="space-y-4">
+            <div>
+              <label htmlFor="handle" className="label">
+                Username
+              </label>
+              <input
+                id="handle"
+                name="handle"
+                className="field lock-field h-11"
+                value={handle}
+                onChange={(event) => setHandle(event.target.value)}
+                placeholder="you@example.com"
+                autoCapitalize="none"
+                autoComplete="username"
+                spellCheck={false}
+                autoFocus={!handle}
+              />
+            </div>
 
-            {pendingPasskey ? (
-              <div className="rounded-xl border border-accent/25 bg-accent-soft/60 p-4">
-                <div className="flex items-start gap-3">
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-accent/20 bg-surface text-accent">
-                    <Icon name="fingerprint" size={17} />
-                  </span>
-                  <div className="min-w-0">
-                    <p className="text-[13px] font-semibold text-ink">Master password verified</p>
-                    <p className="mt-1 text-[11.5px] leading-relaxed text-muted">
-                      Confirm <span className="font-medium text-ink">{pendingPasskey.handle}</span> with your
-                      passkey. The vault key is still derived in this tab.
-                    </p>
-                  </div>
-                </div>
-
-                {!recoveryMode ? (
-                  <div className="mt-4 space-y-2">
-                    <button
-                      type="button"
-                      className="btn-primary h-10 w-full text-[13px]"
-                      onClick={verifyWithPasskey}
-                      disabled={passkeyBusy}
-                    >
-                      {passkeyBusy ? (
-                        <>
-                          <Spinner size={15} />
-                          Waiting for passkey…
-                        </>
-                      ) : (
-                        <>
-                          <Icon name="fingerprint" size={15} />
-                          Use passkey
-                        </>
-                      )}
-                    </button>
-                    {pendingPasskey.recoveryChallengeId && (
-                      <button
-                        type="button"
-                        className="btn-secondary h-10 w-full text-[13px]"
-                        onClick={() => setRecoveryMode(true)}
-                        disabled={passkeyBusy}
-                      >
-                        <Icon name="key" size={15} />
-                        Use recovery code
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <form onSubmit={submitRecovery} className="mt-4 space-y-2">
-                    <label htmlFor="recovery-code" className="label">
-                      Recovery code
-                    </label>
-                    <input
-                      id="recovery-code"
-                      name="recovery-code"
-                      className="field lock-field h-10 font-mono text-[12px] tracking-[0.06em]"
-                      value={recoveryCode}
-                      onChange={(event) => setRecoveryCode(event.target.value)}
-                      placeholder="xxxxx-xxxxx-xxxxx-…"
-                      autoFocus
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        className="btn-secondary h-9 flex-1 text-[12px]"
-                        onClick={() => {
-                          setRecoveryMode(false)
-                          setRecoveryCode('')
-                        }}
-                        disabled={passkeyBusy}
-                      >
-                        Back
-                      </button>
-                      <button type="submit" className="btn-primary h-9 flex-1 text-[12px]" disabled={passkeyBusy}>
-                        {passkeyBusy ? (
-                          <>
-                            <Spinner size={14} />
-                            Verifying…
-                          </>
-                        ) : (
-                          'Verify code'
-                        )}
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                <button
-                  type="button"
-                  className="mt-3 w-full text-center text-[11px] text-muted hover:text-ink"
-                  onClick={cancelPasskey}
-                  disabled={passkeyBusy}
-                >
-                  Cancel
-                </button>
+            {mode === 'recover' && (
+              <div>
+                <label htmlFor="vault-recovery-key" className="label">
+                  Recovery key
+                </label>
+                <input
+                  id="vault-recovery-key"
+                  name="vault-recovery-key"
+                  className="field lock-field h-10 font-mono text-[12px] tracking-[0.06em]"
+                  value={vaultRecoveryKey}
+                  onChange={(event) => setVaultRecoveryKey(event.target.value)}
+                  placeholder="xxxxx-xxxxx-xxxxx-…"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
               </div>
-            ) : (
-              <form onSubmit={submit} className="space-y-4">
-                <div>
-                  <label htmlFor="handle" className="label">
-                    Username
-                  </label>
-                  <input
-                    id="handle"
-                    name="handle"
-                    className="field lock-field h-11"
-                    value={handle}
-                    onChange={(event) => setHandle(event.target.value)}
-                    placeholder="you@example.com"
-                    autoCapitalize="none"
-                    autoComplete="username"
-                    spellCheck={false}
-                    autoFocus={!handle}
-                  />
-                </div>
+            )}
 
-                <div>
-                  <div className="flex items-baseline justify-between">
-                    <label htmlFor="master-password" className="label">
-                      Master password
-                    </label>
-                    {mode === 'create' && <span className="text-[10.5px] text-faint">10+ characters</span>}
-                  </div>
-                  <PasswordField
-                    id="master-password"
-                    name="master-password"
-                    value={password}
-                    onChange={setPassword}
-                    placeholder={mode === 'create' ? 'Choose a strong password' : 'Enter your master password'}
-                    autoComplete={mode === 'create' ? 'new-password' : 'current-password'}
-                  />
-                  {mode === 'create' && password.length > 0 && (
-                    <div className="mt-2">
-                      <StrengthMeter strength={strength} />
-                    </div>
-                  )}
-                </div>
-
-                {mode === 'create' && (
-                  <div>
-                    <label htmlFor="confirm-password" className="label">
-                      Confirm password
-                    </label>
-                    <PasswordField
-                      id="confirm-password"
-                      name="confirm-password"
-                      value={confirm}
-                      onChange={setConfirm}
-                      placeholder="Repeat your master password"
-                      autoComplete="new-password"
-                      onEnter={() => submit()}
-                    />
-                  </div>
+            <div>
+              <div className="flex items-baseline justify-between">
+                <label htmlFor="master-password" className="label">
+                  {mode === 'recover' ? 'New master password' : 'Master password'}
+                </label>
+                {(mode === 'create' || mode === 'recover') && (
+                  <span className="text-[10.5px] text-faint">10+ characters</span>
                 )}
+                {mode === 'unlock' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('recover')
+                      setPassword('')
+                      setConfirm('')
+                      setLocalError(null)
+                      clearError()
+                    }}
+                    className="text-[11px] text-muted hover:text-ink"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
+              <PasswordField
+                id="master-password"
+                name="master-password"
+                value={password}
+                onChange={setPassword}
+                placeholder={
+                  mode === 'create' || mode === 'recover'
+                    ? 'Choose a strong password'
+                    : 'Enter your master password'
+                }
+                autoComplete={
+                  mode === 'create' || mode === 'recover' ? 'new-password' : 'current-password'
+                }
+              />
+              {(mode === 'create' || mode === 'recover') && password.length > 0 && (
+                <div className="mt-2">
+                  <StrengthMeter strength={strength} />
+                </div>
+              )}
+            </div>
 
-                <button type="submit" className="btn-primary h-11 w-full text-[13px]" disabled={busy}>
-                  {busy ? (
-                    <>
-                      <Spinner size={15} />
-                      {mode === 'create' ? 'Encrypting your vault…' : 'Deriving your key…'}
-                    </>
-                  ) : mode === 'create' ? (
-                    <>
-                      <Icon name="lock" size={15} />
-                      Create encrypted vault
-                    </>
-                  ) : (
-                    <>
-                      <Icon name="unlock" size={15} />
-                      Unlock vault
-                    </>
-                  )}
-                </button>
-              </form>
+            {(mode === 'create' || mode === 'recover') && (
+              <div>
+                <label htmlFor="confirm-password" className="label">
+                  Confirm password
+                </label>
+                <PasswordField
+                  id="confirm-password"
+                  name="confirm-password"
+                  value={confirm}
+                  onChange={setConfirm}
+                  placeholder="Repeat your master password"
+                  autoComplete="new-password"
+                  onEnter={() => submit()}
+                />
+              </div>
+            )}
+
+            <button type="submit" className="btn-primary h-11 w-full text-[13px]" disabled={busy}>
+              {busy ? (
+                <>
+                  <Spinner size={15} />
+                  {mode === 'create'
+                    ? 'Encrypting your vault…'
+                    : mode === 'recover'
+                      ? 'Recovering your vault…'
+                      : 'Deriving your key…'}
+                </>
+              ) : mode === 'create' ? (
+                <>
+                  <Icon name="lock" size={15} />
+                  Create encrypted vault
+                </>
+              ) : mode === 'recover' ? (
+                <>
+                  <Icon name="key" size={15} />
+                  Reset master password
+                </>
+              ) : (
+                <>
+                  <Icon name="unlock" size={15} />
+                  Unlock vault
+                </>
+              )}
+            </button>
+          </form>
+
+            {newlyIssuedRecoveryKey && (
+              <div className="mt-4 rounded-xl border border-warn/30 bg-warn/5 p-4">
+                <p className="text-[12px] font-semibold text-ink">Your new recovery key</p>
+                <p className="mt-1 text-[11.5px] leading-relaxed text-muted">
+                  Save it now. It replaces the key you just used and cannot be shown again.
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    readOnly
+                    value={newlyIssuedRecoveryKey}
+                    aria-label="New recovery key"
+                    className="field h-9 min-w-0 flex-1 font-mono text-[11px] tracking-[0.04em]"
+                    onFocus={(event) => event.currentTarget.select()}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary h-9 shrink-0 px-2.5 text-[12px]"
+                    onClick={() => void copy(newlyIssuedRecoveryKey, 'lock-recovery')}
+                  >
+                    <Icon name={copied === 'lock-recovery' ? 'check' : 'copy'} size={13} />
+                    {copied === 'lock-recovery' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
             )}
 
             {shownError && (
@@ -447,10 +386,10 @@ export function LockScreen() {
             )}
 
             <p className="mt-4 text-center text-[11px] leading-relaxed text-faint">
-              {pendingPasskey
-                ? 'The passkey confirms the server session. Your master password still decrypts the vault.'
-                : mode === 'create'
-                  ? 'Your master password never leaves this browser.'
+              {mode === 'create'
+                ? 'Your master password never leaves this browser.'
+                : mode === 'recover'
+                  ? 'Your recovery key unwraps the vault key in this browser and rotates to a new recovery key.'
                   : 'Only an authentication proof is sent. Your vault stays encrypted.'}
             </p>
         </main>

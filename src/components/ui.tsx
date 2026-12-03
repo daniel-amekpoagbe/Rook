@@ -18,7 +18,6 @@ import {
   LuEye,
   LuEyeOff,
   LuFileText,
-  LuFingerprint,
   LuGlobe,
   LuInfo,
   LuKeyRound,
@@ -44,7 +43,6 @@ import {
   LuSparkles,
   LuStar,
   LuSun,
-  LuTimer,
   LuTrash2,
   LuTriangleAlert,
   LuUndo2,
@@ -64,8 +62,6 @@ const ICONS: Record<string, IconType> = {
   archive: LuArchive,
   arrowLeft: LuArrowLeft,
   arrowUpRight: LuArrowUpRight,
-  audit: LuShieldCheck,
-  authenticator: LuTimer,
   card: LuCreditCard,
   check: LuCheck,
   checkCircle: LuCircleCheck,
@@ -79,7 +75,6 @@ const ICONS: Record<string, IconType> = {
   edit: LuPencil,
   eye: LuEye,
   eyeOff: LuEyeOff,
-  fingerprint: LuFingerprint,
   generator: LuSparkles,
   globe: LuGlobe,
   help: LuCircleHelp,
@@ -183,10 +178,12 @@ export function StrengthMeter({
 export function useCopyToClipboard(clearAfterMs = 30_000) {
   const [copied, setCopied] = useState<string | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(
     () => () => {
       if (timer.current) clearTimeout(timer.current)
+      if (feedbackTimer.current) clearTimeout(feedbackTimer.current)
     },
     [],
   )
@@ -197,6 +194,7 @@ export function useCopyToClipboard(clearAfterMs = 30_000) {
       await navigator.clipboard.writeText(value)
       setCopied(key)
       if (timer.current) clearTimeout(timer.current)
+      if (feedbackTimer.current) clearTimeout(feedbackTimer.current)
       timer.current = setTimeout(async () => {
         try {
           const current = await navigator.clipboard.readText()
@@ -206,7 +204,7 @@ export function useCopyToClipboard(clearAfterMs = 30_000) {
         }
         setCopied(null)
       }, clearAfterMs)
-      setTimeout(() => setCopied((prev) => (prev === key ? null : prev)), 1600)
+      feedbackTimer.current = setTimeout(() => setCopied((prev) => (prev === key ? null : prev)), 1600)
     },
   }
 }
