@@ -6,7 +6,7 @@ import {
   generatorEntropyBits,
   type GeneratorOptions,
 } from '~/lib/generator'
-import type { Entry, EntryType } from '~/lib/vault'
+import type { Entry, EntryType, Folder } from '~/lib/vault'
 import { Icon, Modal, StrengthMeter, cx, useCopyToClipboard } from './ui'
 
 export const TYPE_META: Record<EntryType, { label: string; icon: string }> = {
@@ -249,11 +249,13 @@ function emptyDraft(type: EntryType): Entry {
 
 export function EntryForm({
   entry,
+  folders,
   onSave,
   onCancel,
   initialGeneratorOpen = false,
 }: {
   entry: Entry
+  folders: Folder[]
   onSave: (entry: Entry) => void
   onCancel: () => void
   initialGeneratorOpen?: boolean
@@ -273,13 +275,25 @@ export function EntryForm({
 
   const strength = scorePassword(draft.password ?? '')
   const meta = TYPE_META[draft.type]
+  const sortedFolders = useMemo(
+    () =>
+      [...folders].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+      ),
+    [folders],
+  )
 
   function submit() {
     const title = draft.title.trim()
     if (!title) return
+    const folderId =
+      draft.folderId && folders.some((folder) => folder.id === draft.folderId)
+        ? draft.folderId
+        : undefined
     onSave({
       ...draft,
       title,
+      folderId,
       tags: tagText
         .split(',')
         .map((tag) => tag.trim())
@@ -332,6 +346,22 @@ export function EntryForm({
                   placeholder={draft.type === 'login' ? 'e.g. GitHub' : 'Untitled'}
                   autoFocus
                 />
+              </div>
+              <div>
+                <Label htmlFor="entry-folder">Folder</Label>
+                <select
+                  id="entry-folder"
+                  className="field"
+                  value={draft.folderId ?? ''}
+                  onChange={(event) => set('folderId', event.target.value || undefined)}
+                >
+                  <option value="">No folder</option>
+                  {sortedFolders.map((folder) => (
+                    <option key={folder.id} value={folder.id}>
+                      {folder.name}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
                 <Label htmlFor="entry-tags">Tags</Label>

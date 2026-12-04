@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useVault, type ConflictChoice } from '~/lib/vault-context'
 import {
+  addFolder,
   hostOf,
   matchesQuery,
   newEntry,
+  removeFolder,
+  renameFolder,
   restoreEntry,
   restoreVersion,
   sortEntries,
@@ -14,9 +17,11 @@ import {
   type Entry,
   type EntrySort,
   type EntryType,
+  type Folder,
 } from '~/lib/vault'
 import { AuditModal } from './AuditPanel'
 import { EntryForm, GeneratorModal, TYPE_META, newDraft } from './EntryEditor'
+import { FolderDialog, type FolderDialogValue } from './FolderDialog'
 import { SentSharesDialog } from './SentSharesDialog'
 import { SettingsModal } from './SettingsPanel'
 import { ShareDialog } from './ShareDialog'
@@ -161,6 +166,7 @@ function FieldRow({
 function EntryDetail({
   entry,
   history,
+  folderName,
   onEdit,
   onDelete,
   onToggleFavorite,
@@ -173,6 +179,7 @@ function EntryDetail({
 }: {
   entry: Entry
   history: Entry[]
+  folderName?: string
   onEdit: () => void
   onDelete: () => void
   onToggleFavorite: () => void
@@ -198,6 +205,11 @@ function EntryDetail({
             <Icon name="close" size={16} />
           </button>
           <span className="chip">{trashed ? 'Trash' : meta.label}</span>
+          {folderName && (
+            <span className="chip max-w-[180px] truncate normal-case tracking-normal">
+              {folderName}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
           {trashed ? (
@@ -433,6 +445,8 @@ export function VaultApp() {
   const [filter, setFilter] = useState<Filter>('all')
   const [sort, setSort] = useState<EntrySort>('title')
   const [tagFilter, setTagFilter] = useState('all')
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null)
+  const [folderDialog, setFolderDialog] = useState<FolderDialogValue | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [editing, setEditing] = useState<Entry | null>(null)
   const [editGeneratorOpen, setEditGeneratorOpen] = useState(false)
@@ -452,9 +466,43 @@ export function VaultApp() {
 
   const entries = data?.entries ?? []
   const trash = data?.trash ?? []
+  const folders = data?.folders ?? []
+  const activeFolder = folders.find((folder) => folder.id === activeFolderId) ?? null
+  const selectedFolder = selectedId
+    ? folders.find(
+        (folder) =>
+          folder.id ===
+          (entries.find((entry) => entry.id === selectedId) ??
+            trash.find((entry) => entry.id === selectedId))?.folderId,
+      ) ?? null
+    : null
+
+  const sortedFolders = useMemo(
+    () =>
+      [...folders].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+      ),
+    [folders],
+  )
+
+  const folderCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const entry of entries) {
+      if (entry.folderId) {
+        counts.set(entry.folderId, (counts.get(entry.folderId) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [entries])
+
+  useEffect(() => {
+    if (activeFolderId && !folders.some((folder) => folder.id === activeFolderId)) {
+      setActiveFolderId(null)
+    }
+  }, [activeFolderId, folders])
 
   const tagOptions = useMemo(() => {
-    const source =
+    let source =
       filter === 'trash'
         ? trash
         : filter === 'favorites'
@@ -462,10 +510,13 @@ export function VaultApp() {
           : filter === 'all'
             ? entries
             : entries.filter((entry) => entry.type === filter)
+    if (activeFolderId && filter !== 'trash') {
+      source = source.filter((entry) => entry.folderId === activeFolderId)
+    }
     return [...new Set(source.flatMap((entry) => entry.tags))].sort((a, b) =>
       a.localeCompare(b, undefined, { sensitivity: 'base' }),
     )
-  }, [entries, trash, filter])
+  }, [activeFolderId, entries, trash, filter])
 
   useEffect(() => {
     if (tagFilter !== 'all' && !tagOptions.includes(tagFilter)) setTagFilter('all')
@@ -499,10 +550,13 @@ export function VaultApp() {
       if (filter !== 'trash' && tagFilter !== 'all' && !entry.tags.includes(tagFilter)) {
         return false
       }
+      if (filter !== 'trash' && activeFolderId && entry.folderId !== activeFolderId) {
+        return false
+      }
       return matchesQuery(entry, query)
     })
     return filter === 'trash' ? sortTrash(filtered) : sortEntries(filtered, sort)
-  }, [entries, trash, filter, query, sort, tagFilter])
+  }, [activeFolderId, entries, trash, filter, query, sort, tagFilter])
 
   const groupFavorites = filter !== 'trash' && filter !== 'favorites'
   const favoriteVisible = groupFavorites ? visible.filter((entry) => entry.favorite) : []
@@ -544,6 +598,7 @@ export function VaultApp() {
   function restore(id: string) {
     mutate((current) => restoreEntry(current, id))
     setFilter('all')
+    setActiveFolderId(null)
     setQuery('')
     setSelectedId(id)
   }
@@ -575,15 +630,33 @@ export function VaultApp() {
     }
   }
 
+  function selectFilter(value: Filter) {
+    setFilter(value)
+    setActiveFolderId(null)
+  }
+
+  function selectFolder(folderId: string) {
+    setActiveFolderId(folderId)
+    setFilter('all')
+    setQuery('')
+    setTagFilter('all')
+    setSelectedId(null)
+    setEditing(null)
+    setEditGeneratorOpen(false)
+    setRailOpen(false)
+  }
+
   function startCreate(type: EntryType) {
     setNewMenuOpen(false)
     setRailOpen(false)
     setEditGeneratorOpen(false)
-    setEditing(newDraft(type))
+    const draft = newDraft(type)
+    setEditing(activeFolderId ? { ...draft, folderId: activeFolderId } : draft)
   }
 
   function openEntry(entry: Entry) {
     setFilter('all')
+    setActiveFolderId(null)
     setQuery('')
     setTagFilter('all')
     setSelectedId(entry.id)
@@ -595,11 +668,62 @@ export function VaultApp() {
   function generateForEntry(entry: Entry) {
     setAuditOpen(false)
     setFilter('all')
+    setActiveFolderId(null)
     setQuery('')
     setTagFilter('all')
     setSelectedId(entry.id)
     setEditGeneratorOpen(true)
     setEditing(entry)
+  }
+
+  function folderError(error: unknown): string {
+    const message = error instanceof Error ? error.message : String(error)
+    if (message === 'FOLDER_EXISTS') return 'A folder with that name already exists.'
+    if (message === 'FOLDER_LIMIT') return 'Folders are limited to 100.'
+    if (message === 'FOLDER_NAME_REQUIRED') return 'Enter a folder name.'
+    return 'The folder could not be saved.'
+  }
+
+  function saveFolder(name: string): string | null {
+    if (!folderDialog) return null
+    if (folderDialog.mode === 'create') {
+      const now = new Date().toISOString()
+      const folder: Folder = {
+        id: crypto.randomUUID(),
+        name,
+        createdAt: now,
+        updatedAt: now,
+      }
+      try {
+        mutate((current) => addFolder(current, folder))
+      } catch (error) {
+        return folderError(error)
+      }
+      setActiveFolderId(folder.id)
+      setFilter('all')
+      setQuery('')
+      setTagFilter('all')
+      setSelectedId(null)
+      setEditing(null)
+      setFolderDialog(null)
+      return null
+    }
+
+    try {
+      mutate((current) =>
+        renameFolder(current, folderDialog.folder.id, name, new Date().toISOString()),
+      )
+    } catch (error) {
+      return folderError(error)
+    }
+    setFolderDialog(null)
+    return null
+  }
+
+  function deleteFolder(folder: Folder) {
+    mutate((current) => removeFolder(current, folder.id))
+    if (activeFolderId === folder.id) setActiveFolderId(null)
+    setFolderDialog(null)
   }
 
   const selectedTrash = trash.filter((entry) => trashSelection.has(entry.id))
@@ -629,6 +753,7 @@ export function VaultApp() {
     if (selectedTrash.length === 0) return
     mutate((current) => selectedTrash.reduce((next, entry) => restoreEntry(next, entry.id), current))
     setFilter('all')
+    setActiveFolderId(null)
     setQuery('')
     setTagFilter('all')
     setSelectedId(selectedTrash[0]?.id ?? null)
@@ -683,45 +808,56 @@ export function VaultApp() {
           body: 'Items you delete stay here until you remove them permanently.',
           icon: 'trash',
           cta: 'Browse all items',
-          onCta: () => setFilter('all'),
+          onCta: () => selectFilter('all'),
         }
-      : entries.length === 0
-      ? {
-          title: 'Nothing here yet',
-          body: 'Add a login, note, card, or identity. Everything is encrypted before it is saved.',
-          icon: 'archive',
-          cta: 'Add your first login',
-          onCta: () => startCreate('login'),
-        }
-      : filter === 'favorites'
+      : activeFolder && tagFilter === 'all' && !(folderCounts.get(activeFolder.id) ?? 0)
         ? {
-            title: 'No favorites yet',
-            body: 'Star an item to keep it at the top of the list.',
-            icon: 'star',
-            cta: 'Browse all items',
-            onCta: () => setFilter('all'),
+            title: `No items in ${activeFolder.name}`,
+            body: 'Add a login or move an existing item into this folder.',
+            icon: 'folder',
+            cta: 'Add a login',
+            onCta: () => startCreate('login'),
           }
-        : filter === 'all'
+        : entries.length === 0
           ? {
-              title: 'Nothing to show',
-              body: 'Clear the search to see everything in the vault.',
-              icon: 'search',
-              cta: 'Clear search',
-              onCta: () => setQuery(''),
+              title: 'Nothing here yet',
+              body: 'Add a login, note, card, or identity. Everything is encrypted before it is saved.',
+              icon: 'archive',
+              cta: 'Add your first login',
+              onCta: () => startCreate('login'),
             }
-          : (() => {
-              const type = filter
-              const singular = TYPE_META[type].label.toLowerCase()
-              const article = singular === 'identity' ? 'an' : 'a'
-              const plural = { login: 'logins', note: 'notes', card: 'cards', identity: 'identities' }[type]
-              return {
-                title: `No ${plural} yet`,
-                body: `Add ${article} ${singular} to fill this view.`,
-                icon: TYPE_META[type].icon,
-                cta: `Add ${article} ${singular}`,
-                onCta: () => startCreate(type),
+          : filter === 'favorites'
+            ? {
+                title: 'No favorites yet',
+                body: 'Star an item to keep it at the top of the list.',
+                icon: 'star',
+                cta: 'Browse all items',
+                onCta: () => selectFilter('all'),
               }
-            })()
+            : filter === 'all'
+              ? {
+                  title: 'Nothing to show',
+                  body: 'Clear the search and tag filters to see everything in this view.',
+                  icon: 'search',
+                  cta: 'Clear filters',
+                  onCta: () => {
+                    setQuery('')
+                    setTagFilter('all')
+                  },
+                }
+              : (() => {
+                  const type = filter
+                  const singular = TYPE_META[type].label.toLowerCase()
+                  const article = singular === 'identity' ? 'an' : 'a'
+                  const plural = { login: 'logins', note: 'notes', card: 'cards', identity: 'identities' }[type]
+                  return {
+                    title: `No ${plural} yet`,
+                    body: `Add ${article} ${singular} to fill this view.`,
+                    icon: TYPE_META[type].icon,
+                    cta: `Add ${article} ${singular}`,
+                    onCta: () => startCreate(type),
+                  }
+                })()
 
   const formOpen = Boolean(editing)
   const detailOpen = Boolean(selected) || formOpen
@@ -771,10 +907,10 @@ export function VaultApp() {
                 key={item.value}
                 type="button"
                 onClick={() => {
-                  setFilter(item.value)
+                  selectFilter(item.value)
                   setRailOpen(false)
                 }}
-                className={cx('nav-item', filter === item.value && 'nav-item-active')}
+                className={cx('nav-item', filter === item.value && !activeFolderId && 'nav-item-active')}
                 aria-current={filter === item.value ? 'page' : undefined}
                 aria-label={`${item.label}, ${counts[item.value]} ${counts[item.value] === 1 ? 'item' : 'items'}`}
               >
@@ -788,6 +924,66 @@ export function VaultApp() {
                 <span className="font-mono text-[10.5px] text-faint tabular-nums">{counts[item.value]}</span>
               </button>
             ))}
+          </div>
+
+          <div className="flex items-end justify-between px-2 pt-4 pb-1.5">
+            <p className="text-[10.5px] font-semibold tracking-[0.08em] text-faint uppercase">
+              Folders
+            </p>
+            <button
+              type="button"
+              className="icon-btn size-6"
+              aria-label="New folder"
+              title="New folder"
+              onClick={() => {
+                setFolderDialog({ mode: 'create' })
+                setRailOpen(false)
+              }}
+            >
+              <Icon name="plus" size={13} />
+            </button>
+          </div>
+          <div className="space-y-0.5">
+            {sortedFolders.map((folder) => {
+              const count = folderCounts.get(folder.id) ?? 0
+              const active = activeFolderId === folder.id
+              return (
+                <div key={folder.id} className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => selectFolder(folder.id)}
+                    className={cx('nav-item min-w-0 flex-1', active && 'nav-item-active')}
+                    aria-current={active ? 'page' : undefined}
+                    aria-label={`${folder.name}, ${count} ${count === 1 ? 'item' : 'items'}`}
+                  >
+                    <Icon
+                      name="folder"
+                      size={16}
+                      className={active ? 'text-accent' : 'text-faint'}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-left">{folder.name}</span>
+                    <span className="font-mono text-[10.5px] text-faint tabular-nums">{count}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn size-7 shrink-0 text-faint"
+                    aria-label={`Manage ${folder.name}`}
+                    title={`Manage ${folder.name}`}
+                    onClick={() => {
+                      setFolderDialog({ mode: 'edit', folder })
+                      setRailOpen(false)
+                    }}
+                  >
+                    <Icon name="more" size={14} />
+                  </button>
+                </div>
+              )
+            })}
+            {folders.length === 0 && (
+              <p className="px-2 py-1 text-[11px] leading-relaxed text-faint">
+                Create a folder per client to keep their credentials together.
+              </p>
+            )}
           </div>
 
           <NavGroupLabel>Tools</NavGroupLabel>
@@ -958,6 +1154,22 @@ export function VaultApp() {
               </button>
             )}
           </div>
+
+          {activeFolder && filter !== 'trash' && (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-line bg-surface-2 px-2 py-1.5">
+              <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-muted">
+                <Icon name="folder" size={13} className="shrink-0 text-faint" />
+                <span className="truncate">{activeFolder.name}</span>
+              </span>
+              <button
+                type="button"
+                className="shrink-0 text-[11px] text-faint hover:text-ink"
+                onClick={() => setActiveFolderId(null)}
+              >
+                Clear
+              </button>
+            </div>
+          )}
 
           {filter === 'trash' ? (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -1167,6 +1379,7 @@ export function VaultApp() {
         {formOpen && editing ? (
           <EntryForm
             entry={editing}
+            folders={folders}
             initialGeneratorOpen={editGeneratorOpen}
             onCancel={() => {
               setEditGeneratorOpen(false)
@@ -1184,6 +1397,7 @@ export function VaultApp() {
           <EntryDetail
             entry={selected}
             history={history}
+            folderName={selectedFolder?.name}
             onEdit={() => {
               setEditGeneratorOpen(false)
               setEditing(selected)
@@ -1286,6 +1500,19 @@ export function VaultApp() {
           openEntry(entry)
         }}
         onGeneratePassword={generateForEntry}
+      />
+      <FolderDialog
+        value={folderDialog}
+        folders={folders}
+        itemCount={
+          folderDialog?.mode === 'edit'
+            ? (folderCounts.get(folderDialog.folder.id) ?? 0) +
+              trash.filter((entry) => entry.folderId === folderDialog.folder.id).length
+            : 0
+        }
+        onClose={() => setFolderDialog(null)}
+        onSave={saveFolder}
+        onDelete={deleteFolder}
       />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <GeneratorModal open={generatorOpen} onClose={() => setGeneratorOpen(false)} />

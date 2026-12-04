@@ -2,12 +2,16 @@ import { BASE, artifactPath, launchBrowser } from './helpers.mjs'
 
 const HANDLE = process.env.HANDLE ?? `e2e.${Date.now().toString().slice(-6)}@example.com`
 const MASTER = 'mango-otter-vinyl-harbor-cobalt'
+const PASSWORD = 'Tr0ub4dor&3-correct-horse'
 
 const t0 = Date.now()
 const log = (...args) => console.log(`• [${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...args)
 
 const browser = await launchBrowser()
 const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+await context.grantPermissions(['clipboard-read', 'clipboard-write'], {
+  origin: new URL(BASE).origin,
+})
 const page = await context.newPage()
 
 const consoleErrors = []
@@ -65,7 +69,7 @@ try {
   }
   await page.fill('input[name="title"]', 'GitHub')
   await page.fill('input[name="username"]', 'daniel@example.com')
-  await page.fill('input[name="password"]', 'Tr0ub4dor&3-correct-horse')
+  await page.fill('input[name="password"]', PASSWORD)
   await page.fill('input[name="url"]', 'https://github.com/login')
   await page.fill('textarea[name="notes"]', 'Personal account.')
   await page.getByRole('button', { name: 'Save', exact: true }).click()
@@ -73,7 +77,17 @@ try {
   log('entry saved, detail view rendered')
 
   await page.waitForSelector('button:has-text("Copy password")', { timeout: 5000 })
-  log('copy controls present')
+  await page.getByRole('button', { name: 'Copy password', exact: true }).click()
+  let copiedPassword = ''
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    copiedPassword = await page.evaluate(() => navigator.clipboard.readText())
+    if (copiedPassword === PASSWORD) break
+    await page.waitForTimeout(100)
+  }
+  if (copiedPassword !== PASSWORD) {
+    throw new Error('Copy password did not put the password on the clipboard')
+  }
+  log('copy controls present and copy password works')
 
   await page.getByRole('button', { name: 'Security audit', exact: true }).click()
   await page.waitForSelector('text=Security audit', { timeout: 10000 })

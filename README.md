@@ -32,6 +32,8 @@ Supabase is the PostgreSQL host. Rook does not use Supabase Auth, because the ma
 
 - Logins, secure notes, cards, and identities
 - Create, edit, favorite, tag, search, and sort
+- One-level folders for grouping credentials, with counts and folder filtering
+- Folder names and assignments are encrypted with the vault; the server never sees them
 - The last 20 versions of an item, trash, restore, and permanent delete
 - Permanent-delete tombstones, so a stale copy cannot resurrect a deleted item
 - Save conflicts: merge both versions, keep this tab, or load the server version
@@ -41,12 +43,11 @@ Supabase is the PostgreSQL host. Rook does not use Supabase Auth, because the ma
 
 **Sharing**
 
-- Share a login with another Rook account by handle
-- The share key is wrapped to the recipient’s P-256 public key in the owner’s browser
-- Shares expire after three days
-- The recipient can read the item. It is not copied into their vault
-- Owners can revoke one recipient. Recipients can remove a share from their inbox
-- Older link-style shares stay readable until they expire. New links are not created
+- Create a read-only link for a login
+- The share key stays in the URL fragment; the server stores only ciphertext
+- Links expire after three days, and the owner can revoke one from the item or from Shared by me
+- Anyone with the link can view and copy the login. It is not copied into their vault
+- The public page shows the login read-only, with per-field copy controls and a link to its website
 
 **Account**
 
@@ -134,9 +135,9 @@ recipient_shares(id, owner_id, recipient_id, entry_id, ciphertext, nonce,
 vault_recovery(user_id, auth_hash, ciphertext, nonce, created_at, updated_at)
 ```
 
-`shares` is the older link-style table. `recipient_shares` is the current share. Session rows store a hash of the cookie, not the cookie itself. The vault recovery proof is stored as a SHA-256 hash. `vault_recovery` holds the vault key sealed under a key derived from the recovery key, bound to the account handle.
+`shares` holds the active read-only links. `recipient_shares` is retained for older recipient-bound shares. Session rows store a hash of the cookie, not the cookie itself. The vault recovery proof is stored as a SHA-256 hash. `vault_recovery` holds the vault key sealed under a key derived from the recovery key, bound to the account handle.
 
-The current vault format is version 8. Versions 2 through 7 still open; version 6 TOTP/2FA fields and the version 7 audit-ignore flag are discarded and the vault is rewritten on unlock.
+The current vault format is version 9. Versions 2 through 8 still open; version 6 TOTP/2FA fields and the version 7 audit-ignore flag are discarded, older vaults gain an empty folder list, and the vault is rewritten on unlock.
 
 ## Threat model
 
@@ -148,7 +149,7 @@ Anyone who obtains both the recovery key and access to the server can unwrap the
 
 The server is the directory of recipient public keys. A server that substitutes a key could receive a share meant for someone else. A database-only attacker still cannot read the share.
 
-The server can see your handle, vault size, save times, share expiry, who shared with whom, and public keys.
+The server can see your handle, vault size, save times, share expiry, who shared with whom, and public keys. It does not see folder names, tags, or item contents.
 
 ## Develop
 
@@ -196,7 +197,7 @@ If creating an account shows **“New vaults are closed on this server”**, the
 src/lib/crypto.ts              Argon2id, HKDF split, auth proof, AEAD
 src/lib/vault.ts               Item schema, seal and open, history, trash, merge, search
 src/lib/vault-context.tsx      Unlock, save, conflict, re-key, and auto-lock
-src/lib/share.ts               Share payload and older link-style shares
+src/lib/share.ts               Share payload and link keys
 src/lib/recipient-share.ts     P-256 identity and recipient envelopes
 src/lib/import.ts              Chrome, 1Password, Bitwarden, and Rook parsers
 src/lib/generator.ts           Password generator

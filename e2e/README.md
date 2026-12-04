@@ -1,7 +1,7 @@
 # Browser end-to-end tests
 
 These flows run against a real Rook server with a disposable SQLite database.
-They cover registration and unlock, master-password recovery, session
+They cover registration and unlock, folders, master-password recovery, session
 revocation on password rotation, import, history/trash, recipient-bound
 sharing, mobile sharing, conflict recovery, and the product polish checks
 (theme-aware lock screen, list grouping and filters, modal focus/inert
@@ -33,6 +33,13 @@ expiry cleanup.
 `vault.e2e.mjs` creates a vault, adds a login, checks copy controls and the
 security audit, reloads, locks, rejects a wrong password, unlocks again, and
 exercises the password generator and theme toggle.
+
+## Folders flow
+
+`folders.e2e.mjs` creates two client folders, adds an item in one, moves it to
+the other, filters by folder, renames a folder, rejects a duplicate name, and
+deletes a folder while verifying that its items are unfiled rather than deleted.
+It also checks the folder navigation in the narrow layout.
 
 ## Recovery flow
 

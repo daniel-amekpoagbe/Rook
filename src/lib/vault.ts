@@ -5,8 +5,9 @@ export const VAULT_FORMAT = 'rook.vault'
 /** Pre-rename backups remain readable; new saves use `rook.vault`. */
 export const LEGACY_VAULT_FORMAT = 'keynest.vault'
 export const VAULT_FORMAT_VERSION = 1
-export const VAULT_DATA_VERSION = 8
+export const VAULT_DATA_VERSION = 9
 export const MAX_ENTRIES = 10000
+export const MAX_FOLDERS = 100
 export const MAX_HISTORY_VERSIONS = 20
 export const MAX_TRASH_ITEMS = 1000
 export const MAX_TOMBSTONES = 5000
@@ -27,6 +28,7 @@ export const entrySchema = z.object({
   password: z.string().max(2000).optional(),
   url: z.string().max(2000).optional(),
   notes: z.string().max(20000).optional(),
+  folderId: z.string().max(64).optional(),
   card: z
     .object({
       number: z.string().max(40).optional(),
@@ -58,6 +60,15 @@ export const entrySchema = z.object({
 })
 
 export type Entry = z.infer<typeof entrySchema>
+
+export const folderSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().trim().min(1).max(80),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+})
+
+export type Folder = z.infer<typeof folderSchema>
 
 export const tombstoneSchema = z.object({
   id: z.string().min(1),
@@ -91,7 +102,7 @@ export const v4VaultDataSchema = z.object({
 
 /**
  * Version 6 stored TOTP secrets and a user-declared 2FA state. Both features
- * are gone, so the fields are discarded and the vault is rewritten as version 8.
+ * are gone, so the fields are discarded and the vault is rewritten as version 9.
  */
 const v6EntrySchema = entrySchema.extend({
   totp: z.string().max(200).optional(),
@@ -100,10 +111,19 @@ const v6EntrySchema = entrySchema.extend({
 
 /**
  * Version 7 added a per-item audit-ignore flag. The flag is gone, so it is
- * discarded and the vault is rewritten as version 8.
+ * discarded and the vault is rewritten as version 9.
  */
 const v7EntrySchema = entrySchema.extend({
   auditIgnored: z.boolean().optional(),
+})
+
+/** Version 9 adds one-level folders. */
+export const v8VaultDataSchema = z.object({
+  version: z.literal(8),
+  entries: z.array(entrySchema).max(MAX_ENTRIES),
+  trash: z.array(entrySchema).max(MAX_TRASH_ITEMS).default([]),
+  history: z.record(z.string(), z.array(entrySchema).max(MAX_HISTORY_VERSIONS)).default({}),
+  tombstones: z.array(tombstoneSchema).max(MAX_TOMBSTONES).default([]),
 })
 
 export const v7VaultDataSchema = z.object({
@@ -124,7 +144,7 @@ export const v6VaultDataSchema = z.object({
 
 /**
  * Version 5 added encrypted attachment metadata. The attachment feature is
- * gone, so the metadata is discarded and the vault is rewritten as version 8.
+ * gone, so the metadata is discarded and the vault is rewritten as version 9.
  */
 export const v5VaultDataSchema = z.object({
   version: z.literal(5),
@@ -137,6 +157,7 @@ export const v5VaultDataSchema = z.object({
 export const vaultDataSchema = z.object({
   version: z.literal(VAULT_DATA_VERSION),
   entries: z.array(entrySchema).max(MAX_ENTRIES),
+  folders: z.array(folderSchema).max(MAX_FOLDERS).default([]),
   trash: z.array(entrySchema).max(MAX_TRASH_ITEMS).default([]),
   history: z.record(z.string(), z.array(entrySchema).max(MAX_HISTORY_VERSIONS)).default({}),
   tombstones: z.array(tombstoneSchema).max(MAX_TOMBSTONES).default([]),
@@ -171,18 +192,86 @@ export function headerAad(kdf: KdfConfig, format: VaultFormat = VAULT_FORMAT): s
 }
 
 export function emptyVault(): VaultData {
-  return { version: VAULT_DATA_VERSION, entries: [], trash: [], history: {}, tombstones: [] }
+  return {
+    version: VAULT_DATA_VERSION,
+    entries: [],
+    trash: [],
+    history: {},
+    tombstones: [],
+    folders: [],
+  }
+}
+
+/**
+ * Drop duplicate folders, merge folders with the same name, and remove
+ * references to folders that no longer exist. The oldest folder id wins so a
+ * concurrent rename on another device keeps a stable container.
+ */
+export function normalizeFolderRefs(data: VaultData): VaultData {
+  const byId = new Map<string, Folder>()
+  for (const folder of data.folders) {
+    if (!byId.has(folder.id)) byId.set(folder.id, folder)
+  }
+
+  const byName = new Map<string, Folder>()
+  for (const folder of byId.values()) {
+    const key = folder.name.toLowerCase()
+    const existing = byName.get(key)
+    if (!existing || folder.createdAt.localeCompare(existing.createdAt) < 0) {
+      byName.set(key, folder)
+    }
+  }
+
+  const folders = [...byName.values()]
+  const valid = new Set(folders.map((folder) => folder.id))
+  const remap = new Map<string, string>()
+  for (const folder of byId.values()) {
+    const winner = byName.get(folder.name.toLowerCase())
+    if (winner && winner.id !== folder.id) remap.set(folder.id, winner.id)
+  }
+
+  const clean = (entry: Entry): Entry => {
+    if (!entry.folderId) return entry
+    const folderId = remap.get(entry.folderId) ?? entry.folderId
+    if (!valid.has(folderId)) {
+      const { folderId: _folderId, ...rest } = entry
+      return rest
+    }
+    return folderId === entry.folderId ? entry : { ...entry, folderId }
+  }
+
+  return {
+    ...data,
+    folders,
+    entries: data.entries.map(clean),
+    trash: data.trash.map(clean),
+    history: Object.fromEntries(
+      Object.entries(data.history).map(([id, versions]) => [id, versions.map(clean)]),
+    ),
+  }
 }
 
 /**
  * Older vaults are migrated on read: v2 gains history and trash, v3/v4 gain
  * permanent-delete tombstones, v5 drops legacy attachment metadata, v6 drops
- * TOTP secrets and the declared 2FA state, and v7 drops the audit-ignore flag.
- * The next save writes the current version.
+ * TOTP secrets and the declared 2FA state, v7 drops the audit-ignore flag, and
+ * v8 gains an empty folder list. The next save writes the current version.
  */
-export function parseVaultData(value: unknown): VaultData {
+function parseVaultDataRaw(value: unknown): VaultData {
   const current = vaultDataSchema.safeParse(value)
   if (current.success) return current.data
+
+  const v8 = v8VaultDataSchema.safeParse(value)
+  if (v8.success) {
+    return {
+      version: VAULT_DATA_VERSION,
+      entries: v8.data.entries,
+      trash: v8.data.trash,
+      history: v8.data.history,
+      tombstones: v8.data.tombstones,
+      folders: [],
+    }
+  }
 
   const v7 = v7VaultDataSchema.safeParse(value)
   if (v7.success) {
@@ -195,6 +284,7 @@ export function parseVaultData(value: unknown): VaultData {
         Object.entries(v7.data.history).map(([id, versions]) => [id, versions.map(strip)]),
       ),
       tombstones: v7.data.tombstones,
+      folders: [],
     }
   }
 
@@ -209,6 +299,7 @@ export function parseVaultData(value: unknown): VaultData {
         Object.entries(v6.data.history).map(([id, versions]) => [id, versions.map(strip)]),
       ),
       tombstones: v6.data.tombstones,
+      folders: [],
     }
   }
 
@@ -220,6 +311,7 @@ export function parseVaultData(value: unknown): VaultData {
       trash: v5.data.trash,
       history: v5.data.history,
       tombstones: v5.data.tombstones,
+      folders: [],
     }
   }
 
@@ -231,6 +323,7 @@ export function parseVaultData(value: unknown): VaultData {
       trash: v4.data.trash,
       history: v4.data.history,
       tombstones: v4.data.tombstones,
+      folders: [],
     }
   }
 
@@ -242,6 +335,7 @@ export function parseVaultData(value: unknown): VaultData {
       trash: history.data.trash,
       history: history.data.history,
       tombstones: [],
+      folders: [],
     }
   }
 
@@ -253,11 +347,16 @@ export function parseVaultData(value: unknown): VaultData {
       trash: [],
       history: {},
       tombstones: [],
+      folders: [],
     }
   }
 
   // Re-run the current schema so the caller gets the useful validation error.
   return vaultDataSchema.parse(value)
+}
+
+export function parseVaultData(value: unknown): VaultData {
+  return normalizeFolderRefs(parseVaultDataRaw(value))
 }
 
 export function sealVault(data: VaultData, vaultKey: Uint8Array, kdf: KdfConfig): EncryptedVault {
@@ -342,6 +441,7 @@ export function newEntry(
     password: fields.password,
     url: fields.url,
     notes: fields.notes,
+    folderId: fields.folderId,
     card: fields.card,
     identity: fields.identity,
     passwordUpdatedAt: fields.passwordUpdatedAt ?? (fields.password ? now : undefined),
@@ -354,6 +454,63 @@ export function newEntry(
 
 export function touch(entry: Entry): Entry {
   return { ...entry, updatedAt: new Date().toISOString() }
+}
+
+export function addFolder(data: VaultData, folder: Folder): VaultData {
+  if (!folder.name.trim()) throw new Error('FOLDER_NAME_REQUIRED')
+  if (data.folders.length >= MAX_FOLDERS) throw new Error('FOLDER_LIMIT')
+  if (
+    data.folders.some(
+      (item) => item.name.toLowerCase() === folder.name.trim().toLowerCase(),
+    )
+  ) {
+    throw new Error('FOLDER_EXISTS')
+  }
+  return { ...data, folders: [...data.folders, { ...folder, name: folder.name.trim() }] }
+}
+
+export function renameFolder(
+  data: VaultData,
+  id: string,
+  name: string,
+  updatedAt: string,
+): VaultData {
+  const trimmed = name.trim()
+  if (!trimmed) throw new Error('FOLDER_NAME_REQUIRED')
+  if (
+    data.folders.some(
+      (folder) => folder.id !== id && folder.name.toLowerCase() === trimmed.toLowerCase(),
+    )
+  ) {
+    throw new Error('FOLDER_EXISTS')
+  }
+  return {
+    ...data,
+    folders: data.folders.map((folder) =>
+      folder.id === id ? { ...folder, name: trimmed, updatedAt } : folder,
+    ),
+  }
+}
+
+/** Deleting a folder only unfiles its items; it never deletes them. */
+export function removeFolder(data: VaultData, id: string): VaultData {
+  if (!data.folders.some((folder) => folder.id === id)) return data
+  return normalizeFolderRefs({
+    ...data,
+    folders: data.folders.filter((folder) => folder.id !== id),
+  })
+}
+
+/** Union folders by id, preferring the newest rename. */
+export function mergeFolders(local: Folder[], remote: Folder[]): Folder[] {
+  const byId = new Map<string, Folder>()
+  for (const folder of [...local, ...remote]) {
+    const existing = byId.get(folder.id)
+    if (!existing || folder.updatedAt.localeCompare(existing.updatedAt) > 0) {
+      byId.set(folder.id, folder)
+    }
+  }
+  return [...byId.values()].slice(0, MAX_FOLDERS)
 }
 
 /**
@@ -689,13 +846,14 @@ export function mergeVaultData(local: VaultData, remote: VaultData): VaultData {
     if (!keptIds.has(id)) delete history[id]
   }
 
-  return {
+  return normalizeFolderRefs({
     version: VAULT_DATA_VERSION,
     entries,
     trash: mergedTrash,
     history,
     tombstones: capTombstones([...tombstonesById.values()]),
-  }
+    folders: mergeFolders(local.folders, remote.folders),
+  })
 }
 
 export function sortTrash(entries: Entry[]): Entry[] {

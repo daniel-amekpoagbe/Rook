@@ -8,7 +8,7 @@ const OWNER_MASTER = 'mango-otter-vinyl-harbor-cobalt'
 const TITLE = 'Shared account'
 const USERNAME = 'shared@example.com'
 const PASSWORD = 'share-secret-7f3a9c'
-const URL = 'https://github.com/login'
+const WEBSITE = 'https://github.com/login'
 const DAY_MS = 24 * 60 * 60 * 1000
 
 const browser = await launchBrowser()
@@ -16,6 +16,11 @@ const ownerContext = await browser.newContext({ viewport: { width: 1280, height:
 const owner = await ownerContext.newPage()
 const guestContext = await browser.newContext({ viewport: { width: 1280, height: 900 } })
 const guest = await guestContext.newPage()
+for (const context of [ownerContext, guestContext]) {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], {
+    origin: new URL(BASE).origin,
+  })
+}
 const errors = []
 const ownerRequests = []
 
@@ -31,6 +36,15 @@ for (const [label, page] of [
 owner.on('request', (request) => {
   ownerRequests.push({ url: request.url(), body: request.postData() ?? '' })
 })
+
+async function expectClipboard(page, expected, label) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const value = await page.evaluate(() => navigator.clipboard.readText())
+    if (value === expected) return
+    await page.waitForTimeout(100)
+  }
+  throw new Error(`${label} did not copy the expected value`)
+}
 
 function withDb(callback) {
   const db = new DatabaseSync(DB_PATH)
@@ -101,12 +115,14 @@ async function createLink(dialog) {
   if (!link.includes('/share/') || !link.includes('#')) {
     throw new Error('share link is missing its fragment key')
   }
+  await dialog.getByRole('button', { name: 'Copy', exact: true }).click()
+  await expectClipboard(owner, link, 'Share dialog Copy')
   return link
 }
 
 try {
   await createAccount(owner, OWNER_HANDLE, OWNER_MASTER)
-  await createLogin(owner, { title: TITLE, username: USERNAME, password: PASSWORD, url: URL })
+  await createLogin(owner, { title: TITLE, username: USERNAME, password: PASSWORD, url: WEBSITE })
   console.log('• owner vault and login created')
 
   ownerRequests.length = 0
@@ -148,8 +164,26 @@ try {
   }
   await guest.getByRole('button', { name: 'Reveal password' }).click()
   await guest.getByText(PASSWORD, { exact: true }).waitFor()
+
+  const body = await guest.locator('body').innerText()
+  if (
+    body.includes('Passwords, shared securely.') ||
+    body.includes('Open Rook') ||
+    body.includes('Copy link')
+  ) {
+    throw new Error('shared page still shows a Rook promo or a share-link card')
+  }
+  const websiteLink = guest.getByRole('link', { name: WEBSITE, exact: true })
+  await websiteLink.waitFor()
+  if ((await websiteLink.getAttribute('href')) !== WEBSITE) {
+    throw new Error('shared page did not link to the login website')
+  }
+  await guest.getByRole('button', { name: 'Copy username to clipboard' }).click()
+  await expectClipboard(guest, USERNAME, 'Copy username')
+  await guest.getByRole('button', { name: 'Copy password to clipboard' }).click()
+  await expectClipboard(guest, PASSWORD, 'Copy password')
   await guest.screenshot({ path: artifactPath('share-link-ready.png') })
-  console.log('• guest viewed the login read-only')
+  console.log('• guest viewed the login, website, and copied credentials')
 
   await dialog.getByRole('button', { name: 'Revoke', exact: true }).click()
   await dialog.getByText('No active links.').waitFor({ timeout: 30_000 })

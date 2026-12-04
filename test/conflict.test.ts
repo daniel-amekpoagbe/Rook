@@ -14,8 +14,9 @@ function vault(
   trash: Entry[] = [],
   history: VaultData['history'] = {},
   tombstones: VaultData['tombstones'] = [],
+  folders: VaultData['folders'] = [],
 ): VaultData {
-  return { version: VAULT_DATA_VERSION, entries, trash, history, tombstones }
+  return { version: VAULT_DATA_VERSION, entries, trash, history, tombstones, folders }
 }
 
 function login(id: string, updatedAt: string, password: string): Entry {

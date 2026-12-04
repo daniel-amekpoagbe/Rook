@@ -65,9 +65,13 @@ function ErrorCard({ message }: { message: string }) {
       </span>
       <h2 className="share-error-title">Link unavailable</h2>
       <p className="share-error-message">{message}</p>
-      <a href="/" className="share-button share-button-secondary mt-5">
-        Open Rook
-      </a>
+      <button
+        type="button"
+        className="share-button share-button-secondary mt-5"
+        onClick={() => window.location.reload()}
+      >
+        Try again
+      </button>
     </div>
   )
 }
@@ -123,17 +127,23 @@ function ShareField({
   )
 }
 
-function WebsiteLink({ url }: { url: string }) {
+function WebsiteCard({ url }: { url: string }) {
   const href = safeShareHref(url)
   return (
-    <div className="share-website">
-      <div className="share-field-label">website</div>
+    <div className="share-site">
+      <p className="share-site-label">Website</p>
       {href ? (
-        <a href={href} target="_blank" rel="noreferrer noopener" className="share-website-link">
-          {url}
+        <a
+          href={href}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="share-site-link"
+        >
+          <span>{url}</span>
+          <Icon name="arrowUpRight" size={14} className="share-site-icon" />
         </a>
       ) : (
-        <span className="share-website-link">{url}</span>
+        <span className="share-site-link">{url}</span>
       )}
     </div>
   )
@@ -158,25 +168,7 @@ function ReadyCard({ payload, expiresAt }: { payload: SharePayload; expiresAt: n
           {payload.username && <ShareField label="username" value={payload.username} />}
           <ShareField label="password" value={payload.password} secret />
         </div>
-
-        {payload.url && <WebsiteLink url={payload.url} />}
       </div>
-    </div>
-  )
-}
-
-function PromoCard() {
-  return (
-    <div className="share-promo">
-      <div className="share-promo-copy">
-        <p className="share-promo-title">Passwords, shared securely.</p>
-        <p className="share-promo-body">
-          Rook is a zero-knowledge password manager. Your master password never leaves your device.
-        </p>
-      </div>
-      <a href="/" className="share-promo-button">
-        Open Rook
-      </a>
     </div>
   )
 }
@@ -259,7 +251,7 @@ export function ShareView({ shareId }: { shareId: string }) {
   return (
     <Shell>
       <ReadyCard payload={state.payload} expiresAt={state.expiresAt} />
-      <PromoCard />
+      {state.payload.url && <WebsiteCard url={state.payload.url} />}
     </Shell>
   )
 }

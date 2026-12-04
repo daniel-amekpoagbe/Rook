@@ -31,7 +31,9 @@ import {
   MAX_HISTORY_VERSIONS,
   MAX_TOMBSTONES,
   MAX_TRASH_ITEMS,
+  mergeFolders,
   mergeVaultData,
+  normalizeFolderRefs,
   openVault,
   openVaultWithFallback,
   openVaultWithFallbackForUnlock,
@@ -1397,13 +1399,14 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         .sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
         .slice(0, MAX_TOMBSTONES)
 
-      const next: VaultData = {
+      const next = normalizeFolderRefs({
         ...local,
+        folders: mergeFolders(local.folders, imported.folders),
         entries: [...mergedEntries.values()],
         trash,
         history: mergedHistory,
         tombstones,
-      }
+      })
 
       dataRef.current = next
       setData(next)

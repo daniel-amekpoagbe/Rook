@@ -528,14 +528,29 @@
   color: #ffffff;
 }
 
-.share-website {
-  margin-top: 18px;
+.share-site {
+  margin-top: 22px;
+  padding: 18px 20px;
+  border: 1px solid #2a2f37;
+  border-radius: 10px;
+  background: #171a1f;
 }
 
-.share-website-link {
-  display: inline-block;
-  margin-top: 3px;
-  color: #c7d2e3;
+.share-site-label {
+  margin: 0;
+  color: #8b93a1;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.share-site-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+  color: #e7eaf0;
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -543,69 +558,15 @@
   transition: color 150ms ease;
 }
 
-a.share-website-link:hover {
+.share-site-link:hover {
   color: #ffffff;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
-.share-promo {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  margin-top: 22px;
-  padding: 20px;
-  border-radius: 10px;
-  background: #2b5fd0;
-  box-shadow: 0 18px 50px rgb(0 0 0 / 0.22);
-}
-
-.share-promo-copy {
-  min-width: 0;
-}
-
-.share-promo-title {
-  margin: 0;
-  color: #ffffff;
-  font-size: 15px;
-  font-weight: 650;
-  line-height: 1.35;
-  letter-spacing: -0.015em;
-}
-
-.share-promo-body {
-  max-width: 300px;
-  margin: 4px 0 0;
-  color: rgb(255 255 255 / 0.82);
-  font-size: 11.5px;
-  line-height: 1.55;
-}
-
-.share-promo-button {
-  display: inline-flex;
-  height: 38px;
+.share-site-icon {
   flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  border-radius: 999px;
-  padding: 0 17px;
-  background: #ffffff;
-  color: #1d4bb5;
-  font-size: 12px;
-  font-weight: 650;
-  text-decoration: none;
-  transition:
-    background-color 150ms ease,
-    transform 150ms ease;
-}
-
-.share-promo-button:hover {
-  background: #f1f5ff;
-}
-
-.share-promo-button:active {
-  transform: translateY(1px);
+  color: #8db6ff;
 }
 
 .share-button {
@@ -733,19 +694,8 @@ a.share-website-link:hover {
     font-size: 12.5px;
   }
 
-  .share-promo {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 16px;
-    padding: 18px;
-  }
-
-  .share-promo-body {
-    max-width: none;
-  }
-
-  .share-promo-button {
-    width: 100%;
+  .share-site {
+    padding: 16px;
   }
 }
 

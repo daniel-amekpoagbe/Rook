@@ -15,6 +15,7 @@ await mkdir(artifacts, { recursive: true })
 
 const scripts = [
   { file: 'e2e/vault.e2e.mjs' },
+  { file: 'e2e/folders.e2e.mjs' },
   { file: 'e2e/recovery.e2e.mjs' },
   { file: 'e2e/session-revocation.e2e.mjs' },
   { file: 'e2e/login-lockout.e2e.mjs' },
